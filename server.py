@@ -1,0 +1,1115 @@
+#!/usr/bin/env python3
+"""
+Story Gallery — Local Apple Photos-style gallery, photo strip, privacy lock & PDF/HTML reader.
+Runs locally on http://127.0.0.1:8765 using only Python 3 standard library.
+"""
+import html as html_mod
+import json
+import mimetypes
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import uuid
+from html.parser import HTMLParser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+DATA_DIR = os.path.join(BASE_DIR, "data")
+UPLOAD_COVERS = os.path.join(BASE_DIR, "uploads", "covers")
+UPLOAD_STORIES = os.path.join(BASE_DIR, "uploads", "stories")
+UPLOAD_GALLERY = os.path.join(BASE_DIR, "uploads", "gallery")
+DB_PATH = os.path.join(DATA_DIR, "stories.json")
+PORT = int(os.environ.get("STORY_GALLERY_PORT", "8765"))
+
+sys.path.insert(0, BASE_DIR)
+import sync_story  # noqa: E402
+
+mimetypes.add_type("application/pdf", ".pdf")
+mimetypes.add_type("image/webp", ".webp")
+mimetypes.add_type("image/heic", ".heic")
+mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+
+
+def expand_path(p):
+    if not p:
+        return ""
+    p = p.strip()
+    if p.startswith(("http://", "https://")):
+        return p
+    return os.path.abspath(os.path.expanduser(p))
+
+
+def load_db():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if not os.path.exists(DB_PATH):
+        data = {"stories": []}
+        save_db(data)
+        return data
+    with open(DB_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_db(data):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = DB_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, DB_PATH)
+
+
+def file_to_url(path):
+    if not path:
+        return ""
+    if path.startswith(("http://", "https://")):
+        return path
+    abs_p = expand_path(path)
+    if not os.path.exists(abs_p):
+        return ""
+    return "/local-file" + urllib.parse.quote(abs_p)
+
+
+
+def detect_story_language(s):
+    if s.get("language"):
+        return s["language"]
+    blob = " ".join([
+        s.get("title") or "",
+        s.get("album") or "",
+        " ".join(s.get("tags") or []),
+    ])
+    if re.search(r"[\u0C00-\u0C7F]", blob) or "telugu" in blob.lower():
+        return "Telugu"
+    if re.search(r"[\u0900-\u097F]", blob) or "hindi" in blob.lower():
+        return "Hindi"
+    if re.search(r"[\u0B80-\u0BFF]", blob) or "tamil" in blob.lower():
+        return "Tamil"
+    hp = expand_path(s.get("html_path", ""))
+    if hp and os.path.isfile(hp):
+        try:
+            with open(hp, "r", encoding="utf-8", errors="ignore") as f:
+                sample = f.read(4096)
+            if re.search(r"[\u0C00-\u0C7F]", sample):
+                return "Telugu"
+            if re.search(r"[\u0900-\u097F]", sample):
+                return "Hindi"
+            if re.search(r"[\u0B80-\u0BFF]", sample):
+                return "Tamil"
+        except Exception:
+            pass
+    return "English"
+
+
+def serialize_story(s):
+    out = dict(s)
+    out["cover_url"] = file_to_url(s.get("cover_path", ""))
+    out["pdf_url"] = file_to_url(s.get("pdf_path", ""))
+    hp = expand_path(s.get("html_path", ""))
+    out["html_url"] = f"/story-html/{urllib.parse.quote(s['id'])}" if (hp and os.path.isfile(hp)) else ""
+    out["has_pdf"] = bool(out["pdf_url"])
+    out["has_html"] = bool(out["html_url"])
+    out["language"] = detect_story_language(s)
+    gpaths = s.get("gallery_paths") or []
+    gallery = []
+    for gp in gpaths:
+        u = file_to_url(gp)
+        if u:
+            gallery.append({"path": expand_path(gp), "url": u})
+    out["gallery"] = gallery
+    out["gallery_paths"] = [g["path"] for g in gallery]
+    return out
+
+
+
+STORY_LIBRARY_DIR = os.path.expanduser("~/StoryLibrary")
+
+
+def normalize_img_key(src, html_dir=""):
+    """Normalize an img src or local path to a comparable absolute path or URL."""
+    if not src:
+        return ""
+    s = src.strip()
+    if s.startswith("/local-file/"):
+        return os.path.abspath(urllib.parse.unquote(s[len("/local-file"):]))
+    if s.startswith("file://"):
+        return os.path.abspath(urllib.parse.unquote(s[len("file://"):]))
+    if s.startswith(("http://", "https://", "data:")):
+        return s
+    if html_dir:
+        return os.path.abspath(os.path.join(html_dir, urllib.parse.unquote(s)))
+    return os.path.abspath(os.path.expanduser(s))
+
+
+def render_editable_html(story):
+    html_path = expand_path(story.get("html_path", ""))
+    if not html_path or not os.path.isfile(html_path):
+        return None
+    html_dir = os.path.dirname(html_path)
+    raw = pathlib.Path(html_path).read_text(encoding="utf-8", errors="ignore")
+
+    def rewrite_img(m):
+        tag = m.group(0)
+        src_m = re.search(r'\bsrc\s*=\s*(["\'])([^"\']+)\1' , tag, re.I)
+        if not src_m:
+            return tag
+        q, orig_src = src_m.group(1), src_m.group(2)
+        if orig_src.startswith(("http://", "https://", "data:", "/local-file/")):
+            display_src = orig_src
+            norm_path = normalize_img_key(orig_src, html_dir)
+        elif orig_src.startswith("file://"):
+            abs_p = os.path.abspath(urllib.parse.unquote(orig_src[len("file://"):]))
+            display_src = "/local-file" + urllib.parse.quote(abs_p) if os.path.exists(abs_p) else orig_src
+            norm_path = abs_p
+        else:
+            abs_p = os.path.abspath(os.path.join(html_dir, urllib.parse.unquote(orig_src)))
+            display_src = "/local-file" + urllib.parse.quote(abs_p) if os.path.exists(abs_p) else orig_src
+            norm_path = abs_p
+        new_tag = tag[:src_m.start()] + f'src={q}{display_src}{q} data-sg-path="{urllib.parse.quote(norm_path)}"' + tag[src_m.end():]
+        return new_tag
+
+    rewritten = re.sub(r"<img\b[^>]*>", rewrite_img, raw, flags=re.I)
+
+    sid_json = json.dumps(story["id"])
+    inject = f"""
+<style id="sg-inline-style">
+.sg-img-wrap {{ position: relative; display: inline-block; max-width: 100%; }}
+.sg-img-wrap > img {{ display: block; max-width: 100%; }}
+.sg-img-del {{
+  position: absolute; top: 10px; right: 10px; z-index: 999;
+  padding: 5px 10px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.28);
+  background: rgba(20, 20, 24, 0.78); color: #fff; font: 600 12px -apple-system, BlinkMacSystemFont, sans-serif;
+  cursor: pointer; opacity: 0; transition: opacity 0.16s ease, background 0.16s ease;
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+}}
+.sg-img-wrap:hover .sg-img-del {{ opacity: 1; }}
+.sg-img-del:hover {{ background: #ff3b30; }}
+.story-gallery-insert {{
+  margin: 28px auto; padding-top: 20px; border-top: 1px solid rgba(128,128,128,0.22);
+  display: flex; flex-direction: column; align-items: center; gap: 18px;
+}}
+.story-added-photo {{ margin: 0; max-width: 100%; text-align: center; }}
+.story-added-photo img {{ max-width: 100%; height: auto; border-radius: 10px; }}
+.sg-block-wrap {{ position: relative; transition: outline 0.15s ease, background 0.15s ease; }}
+.sg-block-del {{
+  position: absolute; top: 8px; right: 8px; z-index: 998;
+  padding: 4px 10px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.22);
+  background: rgba(28, 28, 32, 0.72); color: #fff; font: 600 11.5px -apple-system, BlinkMacSystemFont, sans-serif;
+  cursor: pointer; opacity: 0; transition: opacity 0.15s ease, background 0.15s ease;
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+}}
+.sg-block-wrap:hover > .sg-block-del {{ opacity: 1; }}
+.sg-block-del:hover {{ background: #ff3b30; }}
+.sg-block-wrap.sg-del-hover {{ outline: 2px dashed rgba(255, 59, 48, 0.7); outline-offset: 4px; border-radius: 8px; }}
+.sg-sel-bar {{
+  position: fixed; z-index: 10000; display: none;
+  padding: 5px 12px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.22);
+  background: rgba(20, 20, 24, 0.92); color: #fff; font: 600 12px -apple-system, BlinkMacSystemFont, sans-serif;
+  cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+}}
+.sg-sel-bar:hover {{ background: #ff3b30; }}
+</style>
+<script id="sg-inline-script">
+(function() {{
+  const STORY_ID = {sid_json};
+  function enhanceImages() {{
+    document.querySelectorAll("img").forEach((img) => {{
+      if (img.dataset.sgBound) return;
+      img.dataset.sgBound = "1";
+      const wrap = document.createElement("span");
+      wrap.className = "sg-img-wrap";
+      img.parentNode.insertBefore(wrap, img);
+      wrap.appendChild(img);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "sg-img-del";
+      btn.textContent = "✕ Remove from Story";
+      btn.title = "Remove this photo from the story and photo strip";
+      btn.addEventListener("click", async (e) => {{
+        e.preventDefault();
+        e.stopPropagation();
+        const sgPath = decodeURIComponent(img.dataset.sgPath || img.getAttribute("src") || "");
+        btn.disabled = true;
+        btn.textContent = "Removing…";
+        try {{
+          const res = await fetch("/api/stories/" + encodeURIComponent(STORY_ID) + "/html-images/remove", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify({{ path: sgPath }}),
+          }});
+          const data = await res.json();
+          if (res.ok) {{
+            const fig = wrap.closest("figure.story-added-photo") || wrap.closest("figure");
+            if (fig && fig.querySelectorAll("img").length <= 1) fig.remove();
+            else wrap.remove();
+            if (window.parent && window.parent !== window) {{
+              window.parent.postMessage({{ type: "story-updated", story: data.story, message: "Photo removed from story." }}, "*");
+            }}
+          }} else {{
+            btn.disabled = false;
+            btn.textContent = "✕ Remove from Story";
+          }}
+        }} catch (_) {{
+          btn.disabled = false;
+          btn.textContent = "✕ Remove from Story";
+        }}
+      }});
+      wrap.appendChild(btn);
+    }});
+  }}
+  function enhanceBlocks() {{
+    const selector = "article, blockquote, div.post, div.comment, div.message, div.forum-post, div.reply, section.post, section.comment, section.comments, section.message";
+    const blocks = Array.from(document.querySelectorAll(selector));
+    blocks.forEach((blk, idx) => {{
+      if (blk.dataset.sgBlockBound) return;
+      blk.dataset.sgBlockBound = "1";
+      blk.classList.add("sg-block-wrap");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "sg-block-del";
+      btn.textContent = "✕ Remove Section";
+      btn.title = "Remove this post or comment section from the story";
+      btn.addEventListener("mouseenter", () => blk.classList.add("sg-del-hover"));
+      btn.addEventListener("mouseleave", () => blk.classList.remove("sg-del-hover"));
+      btn.addEventListener("click", async (e) => {{
+        e.preventDefault();
+        e.stopPropagation();
+        btn.disabled = true;
+        btn.textContent = "Removing…";
+        const currentBlocks = Array.from(document.querySelectorAll(selector));
+        const liveIdx = currentBlocks.indexOf(blk);
+        try {{
+          const res = await fetch("/api/stories/" + encodeURIComponent(STORY_ID) + "/html-blocks/remove", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json" }},
+            body: JSON.stringify({{ block_id: blk.id || "", block_index: liveIdx }}),
+          }});
+          const data = await res.json();
+          if (res.ok && data.removed) {{
+            blk.remove();
+            if (window.parent && window.parent !== window) {{
+              window.parent.postMessage({{ type: "story-updated", story: data.story, message: "Section removed from story." }}, "*");
+            }}
+          }} else {{
+            btn.disabled = false;
+            btn.textContent = "✕ Remove Section";
+          }}
+        }} catch (_) {{
+          btn.disabled = false;
+          btn.textContent = "✕ Remove Section";
+        }}
+      }});
+      blk.appendChild(btn);
+    }});
+  }}
+  function initTextRemover() {{
+    const bar = document.createElement("button");
+    bar.type = "button";
+    bar.className = "sg-sel-bar";
+    bar.textContent = "✕ Remove Selected Text";
+    document.body.appendChild(bar);
+    let savedText = "";
+    let savedRange = null;
+
+    function hideBar() {{ bar.style.display = "none"; }}
+
+    // Prevent clicking the floating button from clearing selection or hiding itself
+    bar.addEventListener("mousedown", (e) => {{
+      e.preventDefault();
+      e.stopPropagation();
+    }});
+    bar.addEventListener("mouseup", (e) => {{
+      e.stopPropagation();
+    }});
+
+    document.addEventListener("mouseup", (e) => {{
+      if (e.target === bar || bar.contains(e.target)) return;
+      setTimeout(() => {{
+        const sel = window.getSelection();
+        const txt = sel ? sel.toString().trim() : "";
+        if (!txt || txt.length < 2 || sel.rangeCount === 0) {{
+          hideBar();
+          return;
+        }}
+        savedText = txt;
+        savedRange = sel.getRangeAt(0).cloneRange();
+        const rect = savedRange.getBoundingClientRect();
+        if (!rect || (rect.width === 0 && rect.height === 0)) {{ hideBar(); return; }}
+        bar.style.display = "block";
+        const top = Math.max(10, rect.top - 40);
+        const left = Math.min(window.innerWidth - 200, Math.max(10, rect.left + rect.width / 2 - 90));
+        bar.style.top = top + "px";
+        bar.style.left = left + "px";
+      }}, 15);
+    }});
+
+    document.addEventListener("mousedown", (e) => {{
+      if (e.target !== bar && !bar.contains(e.target)) hideBar();
+    }});
+
+    bar.addEventListener("click", async (e) => {{
+      e.preventDefault();
+      e.stopPropagation();
+      if (!savedText) return;
+      const toRemove = savedText;
+      bar.textContent = "Removing…";
+      bar.disabled = true;
+      try {{
+        const res = await fetch("/api/stories/" + encodeURIComponent(STORY_ID) + "/html-text/remove", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ text: toRemove }}),
+        }});
+        const data = await res.json();
+        if (res.ok && data.removed) {{
+          try {{ if (savedRange) savedRange.deleteContents(); }} catch (_) {{}}
+          try {{ window.getSelection().removeAllRanges(); }} catch (_) {{}}
+          if (window.parent && window.parent !== window) {{
+            window.parent.postMessage({{ type: "story-updated", story: data.story, message: "Selected text removed from story." }}, "*");
+          }}
+        }} else if (window.parent && window.parent !== window) {{
+          window.parent.postMessage({{ type: "story-toast", message: "Could not match that exact snippet — try selecting a slightly shorter phrase." }}, "*");
+        }}
+      }} catch (err) {{
+        if (window.parent && window.parent !== window) {{
+          window.parent.postMessage({{ type: "story-toast", message: "Error removing text: " + err.message }}, "*");
+        }}
+      }}
+      bar.textContent = "✕ Remove Selected Text";
+      bar.disabled = false;
+      savedText = "";
+      savedRange = null;
+      hideBar();
+    }});
+  }}
+  function initAll() {{ enhanceImages(); enhanceBlocks(); initTextRemover(); }}
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initAll);
+  else initAll();
+}})();
+</script>
+"""
+    if re.search(r"</body>", rewritten, re.I):
+        rewritten = re.sub(r"</body>", inject + "</body>", rewritten, count=1, flags=re.I)
+    else:
+        rewritten += inject
+    return rewritten.encode("utf-8")
+
+
+
+VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
+def _line_col_to_offset(text, line, col, line_starts):
+    return line_starts[line - 1] + col
+
+def _is_removable_block(tag, attrs_dict):
+    t = tag.lower()
+    cls = set((attrs_dict.get("class") or "").split())
+    if t == "article":
+        return True
+    if t == "blockquote":
+        return True
+    if t == "div" and ({"post", "comment", "message", "forum-post", "reply"} & cls):
+        return True
+    if t == "section" and ({"post", "comment", "message", "comments"} & cls):
+        return True
+    return False
+
+def remove_block_from_html_file(html_path, block_id="", block_index=-1):
+    html_path = expand_path(html_path)
+    if not html_path or not os.path.isfile(html_path):
+        return False
+    raw = pathlib.Path(html_path).read_text(encoding="utf-8", errors="ignore")
+    line_starts = [0]
+    for m in re.finditer(r"\n", raw):
+        line_starts.append(m.end())
+
+    class BlockFinder(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=False)
+            self.stack = []
+            self.blocks = []  # list of (start_off, end_off, id_str)
+
+        def handle_starttag(self, tag, attrs):
+            t = tag.lower()
+            if t in VOID_TAGS:
+                return
+            line, col = self.getpos()
+            start_off = _line_col_to_offset(raw, line, col, line_starts)
+            attrs_d = dict(attrs)
+            is_blk = _is_removable_block(t, attrs_d)
+            self.stack.append((t, start_off, is_blk, attrs_d.get("id") or ""))
+
+        def handle_endtag(self, tag):
+            t = tag.lower()
+            for i in range(len(self.stack) - 1, -1, -1):
+                st_tag, start_off, is_blk, elem_id = self.stack[i]
+                if st_tag == t:
+                    line, col = self.getpos()
+                    end_tag_start = _line_col_to_offset(raw, line, col, line_starts)
+                    end_off = raw.find(">", end_tag_start)
+                    if end_off == -1:
+                        end_off = len(raw)
+                    else:
+                        end_off += 1
+                    if is_blk:
+                        self.blocks.append((start_off, end_off, elem_id))
+                    del self.stack[i:]
+                    break
+
+    finder = BlockFinder()
+    finder.feed(raw)
+    # Sort blocks in document order (by start offset)
+    finder.blocks.sort(key=lambda x: x[0])
+
+    target_span = None
+    if block_id:
+        for s_off, e_off, eid in finder.blocks:
+            if eid == block_id:
+                target_span = (s_off, e_off)
+                break
+    if target_span is None and isinstance(block_index, int) and 0 <= block_index < len(finder.blocks):
+        s_off, e_off, _ = finder.blocks[block_index]
+        target_span = (s_off, e_off)
+
+    if not target_span:
+        return False
+    s_off, e_off = target_span
+    updated = raw[:s_off] + raw[e_off:]
+    pathlib.Path(html_path).write_text(updated, encoding="utf-8")
+    return True
+
+
+def remove_image_from_html_file(html_path, target_path):
+    html_path = expand_path(html_path)
+    if not html_path or not os.path.isfile(html_path):
+        return False
+    html_dir = os.path.dirname(html_path)
+    target_norm = normalize_img_key(target_path, html_dir)
+    target_base = os.path.basename(target_norm) if target_norm and not target_norm.startswith(("http://", "https://")) else ""
+    raw = pathlib.Path(html_path).read_text(encoding="utf-8", errors="ignore")
+    removed = False
+
+    def matches_src(src_val):
+        cand_norm = normalize_img_key(src_val, html_dir)
+        if cand_norm == target_norm or src_val.strip() == target_path.strip():
+            return True
+        if target_base and not cand_norm.startswith(("http://", "https://")) and os.path.basename(cand_norm) == target_base:
+            return True
+        return False
+
+    # First try removing wrapping <figure ...>...<img ...>...</figure> if it contains a single matching img
+    def repl_figure(m):
+        nonlocal removed
+        block = m.group(0)
+        imgs = re.findall(r'<img\b[^>]*\bsrc\s*=\s*(["\'])([^"\']+)\1[^>]*>' , block, flags=re.I)
+        if len(imgs) == 1 and matches_src(imgs[0][1]):
+            removed = True
+            return ""
+        return block
+
+    updated = re.sub(r"<figure\b[^>]*>.*?</figure>", repl_figure, raw, flags=re.I | re.S)
+
+    # Next remove any standalone matching <img ...> tags
+    def repl_img(m):
+        nonlocal removed
+        tag = m.group(0)
+        src_m = re.search(r'\bsrc\s*=\s*(["\'])([^"\']+)\1' , tag, flags=re.I)
+        if src_m and matches_src(src_m.group(2)):
+            removed = True
+            return ""
+        return tag
+
+    updated = re.sub(r"<img\b[^>]*>", repl_img, updated, flags=re.I)
+
+    if removed:
+        pathlib.Path(html_path).write_text(updated, encoding="utf-8")
+    return removed
+
+
+def copy_photo_to_story_library(photo_path, story):
+    """If photo_path is a local file outside ~/StoryLibrary, copy it into the actress's gallery folder when possible."""
+    if not photo_path or photo_path.startswith(("http://", "https://")):
+        return photo_path
+    abs_p = expand_path(photo_path)
+    if not os.path.isfile(abs_p):
+        return abs_p
+    if abs_p.startswith(os.path.abspath(STORY_LIBRARY_DIR)):
+        return abs_p
+    actress = (story.get("actress") or "").strip()
+    if actress:
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", actress).strip("_")
+        dest_dir = os.path.join(STORY_LIBRARY_DIR, "Actresses", safe_name, "gallery")
+        os.makedirs(dest_dir, exist_ok=True)
+        base_name = os.path.basename(abs_p)
+        dest = os.path.join(dest_dir, base_name)
+        if os.path.exists(dest) and os.path.getsize(dest) != os.path.getsize(abs_p):
+            stem, ext = os.path.splitext(base_name)
+            dest = os.path.join(dest_dir, f"{stem}_{uuid.uuid4().hex[:6]}{ext}")
+        if not os.path.exists(dest):
+            shutil.copy2(abs_p, dest)
+        return dest
+    return abs_p
+
+
+def add_images_to_html_file(html_path, photo_paths):
+    html_path = expand_path(html_path)
+    if not html_path or not os.path.isfile(html_path) or not photo_paths:
+        return 0
+    html_dir = os.path.dirname(html_path)
+    raw = pathlib.Path(html_path).read_text(encoding="utf-8", errors="ignore")
+    figures = []
+    for p in photo_paths:
+        if p.startswith(("http://", "https://")):
+            src = p
+        else:
+            abs_p = expand_path(p)
+            try:
+                rel = os.path.relpath(abs_p, html_dir)
+                src = rel.replace(os.sep, "/") if not rel.startswith("../../../../") else ("file://" + urllib.parse.quote(abs_p))
+            except ValueError:
+                src = "file://" + urllib.parse.quote(abs_p)
+        figures.append(f'  <figure class="story-added-photo"><img src="{src}" loading="lazy" /></figure>')
+    snippet = "\n".join(figures) + "\n"
+    if 'class="story-gallery-insert"' in raw:
+        updated = re.sub(
+            r'(<section class="story-gallery-insert">.*?)(</section>)',
+            lambda m: m.group(1) + snippet + m.group(2),
+            raw,
+            count=1,
+            flags=re.I | re.S,
+        )
+    else:
+        block = f'\n<section class="story-gallery-insert">\n{snippet}</section>\n'
+        if re.search(r"</body>", raw, re.I):
+            updated = re.sub(r"</body>", block + "</body>", raw, count=1, flags=re.I)
+        else:
+            updated = raw + block
+    pathlib.Path(html_path).write_text(updated, encoding="utf-8")
+    return len(figures)
+
+
+
+AP_CACHE_DIR = "/tmp/story-gallery-ap-cache"
+
+
+def list_apple_photos_albums():
+    script = 'tell application "Photos" to get name of every album'
+    res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=15)
+    if res.returncode != 0:
+        return []
+    raw = res.stdout.strip()
+    if not raw:
+        return []
+    names = [n.strip() for n in raw.split(",") if n.strip()]
+    return sorted(set(names), key=lambda x: x.lower())
+
+
+def get_apple_photos_album_items(album_name, limit=48):
+    if not album_name:
+        return []
+    safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", album_name).strip("_") or "album"
+    out_dir = os.path.join(AP_CACHE_DIR, safe_slug)
+    os.makedirs(out_dir, exist_ok=True)
+    # Check if already cached
+    existing = sorted(
+        [
+            os.path.join(out_dir, f)
+            for f in os.listdir(out_dir)
+            if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".heic"))
+        ]
+    )
+    if not existing:
+        esc_album = album_name.replace('\\', '\\\\').replace('"', '\\"')
+        esc_dir = out_dir.replace('\\', '\\\\').replace('"', '\\"')
+        script = f"""
+        tell application "Photos"
+            set targetAlbum to first album whose name is "{esc_album}"
+            set allItems to media items of targetAlbum
+            set totalCount to count of allItems
+            if totalCount > {int(limit)} then
+                set exportItems to items 1 thru {int(limit)} of allItems
+            else
+                set exportItems to allItems
+            end if
+            export exportItems to POSIX file "{esc_dir}" with using originals
+        end tell
+        """
+        subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=45)
+        # Convert any HEIC files in cache to JPG so browsers render them cleanly
+        for fn in list(os.listdir(out_dir)):
+            if fn.lower().endswith(".heic"):
+                src_p = os.path.join(out_dir, fn)
+                dst_p = os.path.join(out_dir, os.path.splitext(fn)[0] + ".jpg")
+                subprocess.run(["sips", "-s", "format", "jpeg", src_p, "--out", dst_p], capture_output=True, timeout=20)
+                if os.path.isfile(dst_p):
+                    try:
+                        os.remove(src_p)
+                    except OSError:
+                        pass
+        existing = sorted(
+            [
+                os.path.join(out_dir, f)
+                for f in os.listdir(out_dir)
+                if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
+            ]
+        )
+    return [{"path": p, "url": file_to_url(p), "name": os.path.basename(p)} for p in existing[: int(limit)]]
+
+
+def _char_to_html_pat(ch):
+    if ch == "'":
+        return r"(?:'|&#x27;|&#39;|&apos;|&rsquo;|&lsquo;|’|‘)"
+    if ch == '"':
+        return r'(?:"|&quot;|&#34;|&ldquo;|&rdquo;|“|”)'
+    if ch == "&":
+        return r"(?:&amp;|&)"
+    if ch == "<":
+        return r"(?:&lt;|<)"
+    if ch == ">":
+        return r"(?:&gt;|>)"
+    if ch in ("-", "–", "—"):
+        return r"(?:-|&ndash;|&mdash;|–|—)"
+    return re.escape(ch)
+
+
+def _token_to_html_pat(tok):
+    return "".join(_char_to_html_pat(c) for c in tok)
+
+
+def remove_text_from_html_file(html_path, selected_text):
+    html_path = expand_path(html_path)
+    if not html_path or not os.path.isfile(html_path):
+        return False
+    text = (selected_text or "").strip()
+    if len(text) < 2:
+        return False
+    raw = pathlib.Path(html_path).read_text(encoding="utf-8", errors="ignore")
+
+    # 1. Exact literal match
+    if text in raw:
+        pathlib.Path(html_path).write_text(raw.replace(text, "", 1), encoding="utf-8")
+        return True
+
+    # 2. HTML-escaped literal match
+    esc_text = html_mod.escape(text, quote=True)
+    if esc_text in raw:
+        pathlib.Path(html_path).write_text(raw.replace(esc_text, "", 1), encoding="utf-8")
+        return True
+
+    # 3. Entity- & tag-aware regex match across whitespace, &nbsp;, and inline/block tags
+    tokens = [_token_to_html_pat(tok) for tok in re.split(r"[\s\u00a0]+", text) if tok]
+    if tokens:
+        sep = r"(?:[\s\u00a0]|&nbsp;|<[^>]{1,120}>)*"
+        pat = sep.join(tokens)
+        m = re.search(pat, raw, flags=re.S)
+        if m:
+            updated = raw[:m.start()] + raw[m.end():]
+            pathlib.Path(html_path).write_text(updated, encoding="utf-8")
+            return True
+
+    return False
+
+class GalleryHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_json(self, payload, status=200):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json_body(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        return json.loads(raw.decode("utf-8"))
+
+    def serve_file(self, abs_path, cache_control="public, max-age=3600"):
+        if not os.path.isfile(abs_path):
+            self.send_error(HTTPStatus.NOT_FOUND, "File not found")
+            return
+        ctype, _ = mimetypes.guess_type(abs_path)
+        if not ctype:
+            ctype = "application/octet-stream"
+        fsize = os.path.getsize(abs_path)
+        range_hdr = self.headers.get("Range")
+
+        start = 0
+        end = fsize - 1
+        status = HTTPStatus.OK
+
+        if range_hdr and range_hdr.startswith("bytes="):
+            m = re.match(r"bytes=(\d*)-(\d*)", range_hdr)
+            if m:
+                if m.group(1):
+                    start = int(m.group(1))
+                if m.group(2):
+                    end = min(int(m.group(2)), fsize - 1)
+                if start <= end < fsize:
+                    status = HTTPStatus.PARTIAL_CONTENT
+
+        length = max(0, end - start + 1)
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{fsize}")
+        self.send_header("Cache-Control", cache_control)
+        self.end_headers()
+
+        try:
+            with open(abs_path, "rb") as f:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path == "/" or path == "/index.html":
+            return self.serve_file(os.path.join(STATIC_DIR, "index.html"), "no-cache")
+
+        if path == "/favicon.ico":
+            return self.serve_file(os.path.join(STATIC_DIR, "favicon-64.png"), "public, max-age=86400")
+        if path == "/favicon.svg":
+            return self.serve_file(os.path.join(STATIC_DIR, "favicon.svg"), "public, max-age=86400")
+        if path == "/apple-touch-icon.png":
+            return self.serve_file(os.path.join(STATIC_DIR, "apple-touch-icon.png"), "public, max-age=86400")
+
+        m_html = re.match(r"^/story-html/([^/]+)$", path)
+        if m_html:
+            sid = urllib.parse.unquote(m_html.group(1))
+            db = load_db()
+            for s in db.get("stories", []):
+                if s["id"] == sid:
+                    rendered = render_editable_html(s)
+                    if rendered is None:
+                        return self.send_error(HTTPStatus.NOT_FOUND, "HTML file not found")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(rendered)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(rendered)
+                    return
+            return self.send_error(HTTPStatus.NOT_FOUND, "Story not found")
+
+        if path.startswith("/static/"):
+            rel = path[len("/static/"):].lstrip("/")
+            target = os.path.abspath(os.path.join(STATIC_DIR, rel))
+            if not target.startswith(os.path.abspath(STATIC_DIR)):
+                return self.send_error(HTTPStatus.FORBIDDEN)
+            return self.serve_file(target, "no-cache")
+
+        if path.startswith("/local-file/"):
+            decoded = urllib.parse.unquote(path[len("/local-file"):])
+            abs_p = os.path.abspath(decoded)
+            return self.serve_file(abs_p)
+
+        if path == "/api/apple-photos/albums":
+            return self.send_json({"albums": list_apple_photos_albums()})
+
+        if path == "/api/apple-photos/album":
+            qs = urllib.parse.parse_qs(parsed.query)
+            album = (qs.get("name") or [""])[0]
+            limit = int((qs.get("limit") or ["48"])[0])
+            items = get_apple_photos_album_items(album, limit=limit)
+            return self.send_json({"album": album, "items": items})
+
+        if path == "/api/stories":
+            db = load_db()
+            stories = [serialize_story(s) for s in db.get("stories", [])]
+            return self.send_json({"stories": stories})
+
+        return self.send_error(HTTPStatus.NOT_FOUND)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path == "/api/sync-library":
+            added = sync_story.scan_library()
+            db = load_db()
+            stories = [serialize_story(s) for s in db.get("stories", [])]
+            return self.send_json({"added": added, "added_count": len(added), "stories": stories})
+
+        if path == "/api/upload":
+            qs = urllib.parse.parse_qs(parsed.query)
+            kind = qs.get("kind", ["story"])[0]
+            raw_name = urllib.parse.unquote(self.headers.get("X-Filename", "file.bin"))
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(raw_name)) or "file"
+            dest_dir = UPLOAD_COVERS if kind == "cover" else (UPLOAD_GALLERY if kind == "gallery" else UPLOAD_STORIES)
+            os.makedirs(dest_dir, exist_ok=True)
+            unique = f"{int(time.time())}_{uuid.uuid4().hex[:6]}_{safe_name}"
+            dest_path = os.path.join(dest_dir, unique)
+            length = int(self.headers.get("Content-Length", "0"))
+            with open(dest_path, "wb") as f:
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    remaining -= len(chunk)
+            return self.send_json({"path": dest_path, "url": file_to_url(dest_path), "filename": safe_name})
+
+        if path == "/api/pick-file":
+            body = self.read_json_body()
+            kind = body.get("kind", "story")
+            multi = bool(body.get("multiple", False))
+            if kind in ("cover", "gallery"):
+                prompt = "Choose photos" if multi else "Choose a cover photo"
+                types = '{"public.image"}'
+            elif kind == "pdf":
+                prompt = "Choose a PDF story file"
+                types = '{"com.adobe.pdf"}'
+            elif kind == "html":
+                prompt = "Choose an HTML story file"
+                types = '{"public.html"}'
+            else:
+                prompt = "Choose a PDF or HTML story file"
+                types = '{"com.adobe.pdf", "public.html"}'
+
+            if multi:
+                script = (
+                    f'set chosen to choose file with prompt "{prompt}" of type {types} with multiple selections allowed\n'
+                    'set out to ""\n'
+                    'repeat with f in chosen\n'
+                    '  set out to out & (POSIX path of f) & linefeed\n'
+                    'end repeat\n'
+                    'return out'
+                )
+            else:
+                script = f'POSIX path of (choose file with prompt "{prompt}" of type {types})'
+
+            try:
+                res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=120)
+                if res.returncode != 0:
+                    return self.send_json({"canceled": True, "path": "", "paths": []})
+                if multi:
+                    paths = [p.strip() for p in res.stdout.splitlines() if p.strip()]
+                    return self.send_json({"canceled": False, "items": [{"path": p, "url": file_to_url(p)} for p in paths]})
+                picked = res.stdout.strip()
+                return self.send_json({"canceled": False, "path": picked, "url": file_to_url(picked)})
+            except Exception as e:
+                return self.send_json({"canceled": True, "error": str(e)}, status=500)
+
+        if path == "/api/reveal":
+            body = self.read_json_body()
+            target = expand_path(body.get("path", ""))
+            if target and os.path.exists(target):
+                subprocess.Popen(["open", "-R", target])
+                return self.send_json({"ok": True})
+            return self.send_json({"ok": False, "error": "File not found"}, status=404)
+
+        if path == "/api/stories":
+            body = self.read_json_body()
+            title = (body.get("title") or "").strip()
+            if not title:
+                return self.send_json({"error": "Title is required"}, status=400)
+            pdf_p = expand_path(body.get("pdf_path", ""))
+            html_p = expand_path(body.get("html_path", ""))
+            cover_p = expand_path(body.get("cover_path", ""))
+            gpaths = [expand_path(p) for p in (body.get("gallery_paths") or []) if p]
+            if not pdf_p and not html_p:
+                return self.send_json({"error": "Please link or upload at least one PDF or HTML story file."}, status=400)
+            tags = body.get("tags", [])
+            if isinstance(tags, str):
+                tags = [t.strip() for t in tags.split(",") if t.strip()]
+            item = {
+                "id": uuid.uuid4().hex[:10],
+                "title": title,
+                "actress": (body.get("actress") or "").strip(),
+                "album": (body.get("album") or "My Stories").strip(),
+                "tags": tags,
+                "cover_path": cover_p,
+                "gallery_paths": gpaths,
+                "pdf_path": pdf_p,
+                "html_path": html_p,
+                "notes": (body.get("notes") or "").strip(),
+                "favorite": bool(body.get("favorite", False)),
+                "status": body.get("status") or "unread",
+                "created_at": int(time.time()),
+                "last_opened": 0,
+                "open_count": 0,
+            }
+            db = load_db()
+            db["stories"].insert(0, item)
+            save_db(db)
+            return self.send_json({"story": serialize_story(item)}, status=201)
+
+        m_img = re.match(r"^/api/stories/([^/]+)/html-images/(add|remove)$", path)
+        if m_img:
+            sid, action = urllib.parse.unquote(m_img.group(1)), m_img.group(2)
+            body = self.read_json_body()
+            db = load_db()
+            for s in db.get("stories", []):
+                if s["id"] == sid:
+                    if action == "remove":
+                        target = (body.get("path") or "").strip()
+                        removed_html = False
+                        if s.get("html_path"):
+                            removed_html = remove_image_from_html_file(s["html_path"], target)
+                        target_norm = normalize_img_key(target)
+                        target_base = os.path.basename(target_norm) if target_norm and not target_norm.startswith(("http://", "https://")) else ""
+                        new_gallery = []
+                        for gp in (s.get("gallery_paths") or []):
+                            gn = normalize_img_key(gp)
+                            same = (gn == target_norm) or (target_base and not gn.startswith(("http://", "https://")) and os.path.basename(gn) == target_base)
+                            if not same:
+                                new_gallery.append(gp)
+                        s["gallery_paths"] = new_gallery
+                        cov_norm = normalize_img_key(s.get("cover_path") or "")
+                        if cov_norm == target_norm or (target_base and not cov_norm.startswith(("http://", "https://")) and os.path.basename(cov_norm) == target_base):
+                            s["cover_path"] = new_gallery[0] if new_gallery else ""
+                        save_db(db)
+                        return self.send_json({"story": serialize_story(s), "removed_from_html": removed_html})
+                    else:
+                        raw_paths = body.get("paths") or []
+                        saved_paths = [copy_photo_to_story_library(p, s) for p in raw_paths if p]
+                        added_html = 0
+                        if s.get("html_path") and saved_paths:
+                            added_html = add_images_to_html_file(s["html_path"], saved_paths)
+                        existing = list(s.get("gallery_paths") or [])
+                        for sp in saved_paths:
+                            if sp not in existing:
+                                existing.append(sp)
+                        s["gallery_paths"] = existing
+                        if not s.get("cover_path") and existing:
+                            s["cover_path"] = existing[0]
+                        save_db(db)
+                        return self.send_json({"story": serialize_story(s), "added_to_html": added_html})
+            return self.send_json({"error": "Not found"}, 404)
+
+        m_blk = re.match(r"^/api/stories/([^/]+)/html-blocks/remove$", path)
+        if m_blk:
+            sid = urllib.parse.unquote(m_blk.group(1))
+            body = self.read_json_body()
+            db = load_db()
+            for s in db.get("stories", []):
+                if s["id"] == sid:
+                    removed = False
+                    if s.get("html_path"):
+                        removed = remove_block_from_html_file(
+                            s["html_path"],
+                            block_id=str(body.get("block_id") or ""),
+                            block_index=int(body.get("block_index", -1)),
+                        )
+                    return self.send_json({"story": serialize_story(s), "removed": bool(removed)})
+            return self.send_json({"error": "Not found"}, status=404)
+
+        m_txt = re.match(r"^/api/stories/([^/]+)/html-text/remove$", path)
+        if m_txt:
+            sid = urllib.parse.unquote(m_txt.group(1))
+            body = self.read_json_body()
+            selected = str(body.get("text") or "")
+            db = load_db()
+            for s in db.get("stories", []):
+                if s["id"] == sid:
+                    removed = False
+                    if s.get("html_path") and selected.strip():
+                        removed = remove_text_from_html_file(s["html_path"], selected)
+                    return self.send_json({"story": serialize_story(s), "removed": bool(removed)})
+            return self.send_json({"error": "Not found"}, status=404)
+
+        m = re.match(r"^/api/stories/([^/]+)/opened$", path)
+        if m:
+            sid = m.group(1)
+            db = load_db()
+            for s in db["stories"]:
+                if s["id"] == sid:
+                    s["last_opened"] = int(time.time())
+                    s["open_count"] = int(s.get("open_count", 0)) + 1
+                    if s.get("status") == "unread":
+                        s["status"] = "reading"
+                    save_db(db)
+                    return self.send_json({"story": serialize_story(s)})
+            return self.send_json({"error": "Not found"}, status=404)
+
+        return self.send_error(HTTPStatus.NOT_FOUND)
+
+    def do_PUT(self):
+        parsed = urllib.parse.urlparse(self.path)
+        m = re.match(r"^/api/stories/([^/]+)$", parsed.path)
+        if not m:
+            return self.send_error(HTTPStatus.NOT_FOUND)
+        sid = m.group(1)
+        body = self.read_json_body()
+        db = load_db()
+        for s in db["stories"]:
+            if s["id"] == sid:
+                for k in ("title", "actress", "album", "notes", "status"):
+                    if k in body and body[k] is not None:
+                        s[k] = str(body[k]).strip()
+                if "backlog" in body:
+                    s["backlog"] = bool(body["backlog"])
+                if "favorite" in body:
+                    s["favorite"] = bool(body["favorite"])
+                if "tags" in body:
+                    tags = body["tags"]
+                    if isinstance(tags, str):
+                        tags = [t.strip() for t in tags.split(",") if t.strip()]
+                    s["tags"] = tags
+                if "gallery_paths" in body:
+                    s["gallery_paths"] = [expand_path(p) for p in (body.get("gallery_paths") or []) if p]
+                for pk in ("cover_path", "pdf_path", "html_path"):
+                    if pk in body:
+                        s[pk] = expand_path(body[pk]) if body[pk] else ""
+                save_db(db)
+                return self.send_json({"story": serialize_story(s)})
+        return self.send_json({"error": "Not found"}, status=404)
+
+    def do_DELETE(self):
+        parsed = urllib.parse.urlparse(self.path)
+        m = re.match(r"^/api/stories/([^/]+)$", parsed.path)
+        if not m:
+            return self.send_error(HTTPStatus.NOT_FOUND)
+        sid = m.group(1)
+        db = load_db()
+        before = len(db["stories"])
+        db["stories"] = [s for s in db["stories"] if s["id"] != sid]
+        if len(db["stories"]) == before:
+            return self.send_json({"error": "Not found"}, status=404)
+        save_db(db)
+        return self.send_json({"deleted": sid})
+
+
+def main():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(UPLOAD_COVERS, exist_ok=True)
+    os.makedirs(UPLOAD_STORIES, exist_ok=True)
+    os.makedirs(UPLOAD_GALLERY, exist_ok=True)
+    load_db()
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), GalleryHandler)
+    print(f"Story Gallery running at http://127.0.0.1:{PORT}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
