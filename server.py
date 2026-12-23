@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -181,6 +182,9 @@ def render_editable_html(story):
 <style id="sg-inline-style">
 .sg-img-wrap {{ position: relative; display: inline-block; max-width: 100%; }}
 .sg-img-wrap > img {{ display: block; max-width: 100%; }}
+.story-added-photo .sg-img-wrap {{ display: inline-block; position: relative; width: fit-content; max-width: 100%; margin: 0 auto; }}
+.story-added-photo.sg-photo-landscape:not(.sg-photo-small) .sg-img-wrap {{ width: 100%; }}
+.story-added-photo .sg-img-wrap > img {{ width: auto; max-width: 100%; height: auto; }}
 .sg-img-del {{
   position: absolute; top: 10px; right: 10px; z-index: 999;
   padding: 5px 10px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.28);
@@ -190,12 +194,24 @@ def render_editable_html(story):
 }}
 .sg-img-wrap:hover .sg-img-del {{ opacity: 1; }}
 .sg-img-del:hover {{ background: #ff3b30; }}
+.story-added-photo.sg-photo-small .sg-img-del {{
+  top: auto; bottom: calc(100% + 6px); right: 0; padding: 4px 8px; font-size: 11px;
+}}
 .story-gallery-insert {{
   margin: 28px auto; padding-top: 20px; border-top: 1px solid rgba(128,128,128,0.22);
   display: flex; flex-direction: column; align-items: center; gap: 18px;
 }}
-.story-added-photo {{ margin: 0; max-width: 100%; text-align: center; }}
-.story-added-photo img {{ max-width: 100%; height: auto; border-radius: 10px; }}
+.story-added-photo {{ margin: 1.5em auto; max-width: 100%; text-align: center; }}
+.story-added-photo img {{
+  display: block; margin: 0 auto; height: auto; max-width: 100%;
+  object-fit: contain; border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(0,0,0,0.16);
+}}
+.story-added-photo.sg-photo-landscape img {{ width: 100%; max-width: 100%; max-height: min(72vh, 820px); }}
+.story-added-photo.sg-photo-portrait img {{ width: auto; max-width: min(420px, 100%); max-height: min(78vh, 860px); }}
+.story-added-photo.sg-photo-square img {{ width: auto; max-width: min(560px, 100%); max-height: min(72vh, 760px); }}
+.story-added-photo.sg-photo-small img {{ width: auto; max-height: none; }}
+.story-added-photo.sg-photo-small.sg-photo-landscape img {{ width: auto; max-width: 100%; }}
 .sg-block-wrap {{ position: relative; transition: outline 0.15s ease, background 0.15s ease; }}
 .sg-block-del {{
   position: absolute; top: 8px; right: 8px; z-index: 998;
@@ -558,39 +574,574 @@ def copy_photo_to_story_library(photo_path, story):
     return abs_p
 
 
+STORY_PHOTO_STYLE_ID = "sg-added-photo-style"
+STORY_PHOTO_CSS = """
+.story-added-photo { margin: 1.5em auto; max-width: 100%; text-align: center; }
+.story-added-photo img {
+  display: block; margin: 0 auto; height: auto; max-width: 100%;
+  object-fit: contain; border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(0,0,0,0.16);
+}
+.story-added-photo.sg-photo-landscape img { width: 100%; max-width: 100%; max-height: min(72vh, 820px); }
+.story-added-photo.sg-photo-portrait img { width: auto; max-width: min(420px, 100%); max-height: min(78vh, 860px); }
+.story-added-photo.sg-photo-square img { width: auto; max-width: min(560px, 100%); max-height: min(72vh, 760px); }
+.story-added-photo.sg-photo-small img { width: auto; max-height: none; }
+.story-added-photo.sg-photo-small.sg-photo-landscape img { width: auto; max-width: 100%; }
+""".strip()
+
+_BLOCK_TAGS = {
+    "p", "div", "section", "article", "blockquote", "figure", "pre",
+    "ul", "ol", "table", "h1", "h2", "h3", "h4", "h5", "h6", "hr",
+    "header", "footer", "main", "aside", "nav",
+}
+_POST_CLASSES = {"post", "turn", "comment", "message", "forum-post", "reply"}
+_HEADER_CLASSES = {"header", "title", "story-title", "byline", "subtitle", "story-header"}
+_FOOTER_CLASSES = {"meta", "footer", "source", "the-end", "story-gallery-insert"}
+_WRAPPER_TAGS = {"article", "main", "div", "section"}
+_THE_END_RE = re.compile(r"(?:THE[\s\-–—_]*END|END OF (?:THE )?STORY)", re.I)
+_SOURCE_LINE_RE = re.compile(r"^\s*(?:Source|Sources)\s*:", re.I)
+_JPEG_SOF_MARKERS = {
+    0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+}
+
+
+def _html_attr(value):
+    return html_mod.escape(str(value or ""), quote=True)
+
+
+def _read_file_prefix(path, nbytes=65536):
+    try:
+        with open(path, "rb") as f:
+            return f.read(nbytes)
+    except OSError:
+        return b""
+
+
+def _png_dimensions(data):
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    if data[12:16] != b"IHDR":
+        return None
+    width, height = struct.unpack(">II", data[16:24])
+    if width > 0 and height > 0:
+        return int(width), int(height)
+    return None
+
+
+def _gif_dimensions(data):
+    if len(data) < 10 or data[:6] not in (b"GIF87a", b"GIF89a"):
+        return None
+    width, height = struct.unpack("<HH", data[6:10])
+    if width > 0 and height > 0:
+        return int(width), int(height)
+    return None
+
+
+def _jpeg_dimensions(data):
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        return None
+    i = 2
+    n = len(data)
+    while i + 3 < n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = data[i]
+        i += 1
+        if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7) or marker == 0x01:
+            continue
+        if i + 1 >= n:
+            break
+        seglen = struct.unpack(">H", data[i:i + 2])[0]
+        if seglen < 2:
+            break
+        if marker in _JPEG_SOF_MARKERS and i + 6 < n:
+            height, width = struct.unpack(">HH", data[i + 3:i + 7])
+            if width > 0 and height > 0:
+                return int(width), int(height)
+            return None
+        i += seglen
+    return None
+
+
+def _webp_dimensions(data):
+    if len(data) < 16 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return None
+    offset = 12
+    n = len(data)
+    while offset + 8 <= n:
+        tag = data[offset:offset + 4]
+        size = struct.unpack("<I", data[offset + 4:offset + 8])[0]
+        payload = offset + 8
+        if tag == b"VP8X" and payload + 10 <= n:
+            width = 1 + int.from_bytes(data[payload + 4:payload + 7], "little")
+            height = 1 + int.from_bytes(data[payload + 7:payload + 10], "little")
+            if width > 0 and height > 0:
+                return width, height
+        elif tag == b"VP8L" and payload + 5 <= n and data[payload] == 0x2F:
+            bits = int.from_bytes(data[payload + 1:payload + 5], "little")
+            width = (bits & 0x3FFF) + 1
+            height = ((bits >> 14) & 0x3FFF) + 1
+            if width > 0 and height > 0:
+                return width, height
+        elif tag == b"VP8 " and payload + 10 <= n:
+            if data[payload + 3:payload + 6] == b"\x9d\x01\x2a":
+                width = struct.unpack("<H", data[payload + 6:payload + 8])[0] & 0x3FFF
+                height = struct.unpack("<H", data[payload + 8:payload + 10])[0] & 0x3FFF
+                if width > 0 and height > 0:
+                    return int(width), int(height)
+        offset = payload + size + (size & 1)
+    return None
+
+
+def _sips_dimensions(path):
+    try:
+        res = subprocess.run(
+            ["sips", "-g", "pixelWidth", "-g", "pixelHeight", path],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    if res.returncode != 0:
+        return None
+    width = height = None
+    for line in (res.stdout or "").splitlines():
+        if "pixelWidth:" in line:
+            try:
+                width = int(line.split(":")[-1].strip())
+            except ValueError:
+                width = None
+        elif "pixelHeight:" in line:
+            try:
+                height = int(line.split(":")[-1].strip())
+            except ValueError:
+                height = None
+    if width and height and width > 0 and height > 0:
+        return width, height
+    return None
+
+
+def read_image_dimensions(path):
+    """Return (width, height) using stdlib header parsing, with a macOS sips fallback."""
+    if not path or path.startswith(("http://", "https://", "data:")):
+        return None
+    abs_p = expand_path(path)
+    if not abs_p or not os.path.isfile(abs_p):
+        return None
+    data = _read_file_prefix(abs_p)
+    for parser in (_png_dimensions, _gif_dimensions, _jpeg_dimensions, _webp_dimensions):
+        dims = parser(data)
+        if dims:
+            return dims
+    return _sips_dimensions(abs_p)
+
+
+def classify_photo_layout(width, height):
+    """Classify a photo as landscape/portrait/square and whether it is small."""
+    if not width or not height:
+        return "unknown", False
+    small = max(width, height) <= 420 or (width <= 520 and height <= 360)
+    ratio = width / float(height)
+    if ratio >= 1.15:
+        kind = "landscape"
+    elif ratio <= 0.87:
+        kind = "portrait"
+    else:
+        kind = "square"
+    return kind, small
+
+
+def photo_img_style(kind, small, width, height):
+    styles = [
+        "display:block",
+        "margin:0 auto",
+        "height:auto",
+        "object-fit:contain",
+        "border-radius:10px",
+        "box-shadow:0 10px 28px rgba(0,0,0,0.16)",
+    ]
+    if small and width:
+        styles.append("width:auto")
+        styles.append(f"max-width:min(100%, {int(width)}px)")
+        if height:
+            styles.append(f"max-height:{int(height)}px")
+    elif kind == "portrait":
+        styles.extend([
+            "width:auto",
+            "max-width:min(420px, 100%)",
+            "max-height:min(78vh, 860px)",
+        ])
+    elif kind == "square":
+        styles.extend([
+            "width:auto",
+            "max-width:min(560px, 100%)",
+            "max-height:min(72vh, 760px)",
+        ])
+    elif kind == "landscape":
+        styles.extend([
+            "width:100%",
+            "max-width:100%",
+            "max-height:min(72vh, 820px)",
+        ])
+    else:
+        styles.extend(["width:auto", "max-width:100%", "max-height:min(78vh, 860px)"])
+    return "; ".join(styles)
+
+
+def photo_figure_html(src, width=None, height=None):
+    kind, small = classify_photo_layout(width, height)
+    classes = ["story-added-photo"]
+    if kind != "unknown":
+        classes.append(f"sg-photo-{kind}")
+    if small:
+        classes.append("sg-photo-small")
+    attrs = [f'src="{_html_attr(src)}"', 'loading="lazy"']
+    attrs.append(f'style="{_html_attr(photo_img_style(kind, small, width, height))}"')
+    return (
+        f'<figure class="{" ".join(classes)}">'
+        f'<img {" ".join(attrs)} />'
+        f"</figure>"
+    )
+
+
+def _photo_src_for_html(photo_path, html_dir):
+    if photo_path.startswith(("http://", "https://")):
+        return photo_path
+    abs_p = expand_path(photo_path)
+    try:
+        rel = os.path.relpath(abs_p, html_dir)
+        if not rel.startswith("../../../../"):
+            return rel.replace(os.sep, "/")
+    except ValueError:
+        pass
+    return "file://" + urllib.parse.quote(abs_p)
+
+
+def ensure_story_photo_styles(raw):
+    if f'id="{STORY_PHOTO_STYLE_ID}"' in raw:
+        return raw
+    block = f'<style id="{STORY_PHOTO_STYLE_ID}">\n{STORY_PHOTO_CSS}\n</style>\n'
+    if re.search(r"</head>", raw, re.I):
+        return re.sub(r"</head>", block + "</head>", raw, count=1, flags=re.I)
+    if re.search(r"<body\b", raw, re.I):
+        return re.sub(r"<body\b", block + "<body", raw, count=1, flags=re.I)
+    return block + raw
+
+
+class _StoryElem:
+    __slots__ = ("tag", "classes", "start", "end", "parent", "children", "text_parts")
+
+    def __init__(self, tag, classes, start, parent):
+        self.tag = tag
+        self.classes = classes
+        self.start = start
+        self.end = start
+        self.parent = parent
+        self.children = []
+        self.text_parts = []
+
+    @property
+    def text(self):
+        bits = list(self.text_parts)
+        for child in self.children:
+            bits.append(child.text)
+        return re.sub(r"\s+", " ", "".join(bits)).strip()
+
+
+def _parse_story_tree(raw):
+    line_starts = [0]
+    for m in re.finditer(r"\n", raw):
+        line_starts.append(m.end())
+
+    root = _StoryElem("#document", set(), 0, None)
+    root.end = len(raw)
+
+    class TreeParser(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=False)
+            self.stack = [root]
+
+        def _off(self):
+            line, col = self.getpos()
+            return _line_col_to_offset(raw, line, col, line_starts)
+
+        def handle_starttag(self, tag, attrs):
+            t = tag.lower()
+            start = self._off()
+            parent = self.stack[-1]
+            classes = set()
+            for k, v in attrs:
+                if k.lower() == "class" and v:
+                    classes = set(v.split())
+                    break
+            elem = _StoryElem(t, classes, start, parent)
+            parent.children.append(elem)
+            if t in VOID_TAGS:
+                gt = raw.find(">", start)
+                elem.end = (gt + 1) if gt != -1 else start
+                return
+            self.stack.append(elem)
+
+        def handle_startendtag(self, tag, attrs):
+            self.handle_starttag(tag, attrs)
+            t = tag.lower()
+            if t not in VOID_TAGS and self.stack[-1].tag == t:
+                elem = self.stack.pop()
+                gt = raw.find(">", elem.start)
+                elem.end = (gt + 1) if gt != -1 else elem.start
+
+        def handle_endtag(self, tag):
+            t = tag.lower()
+            for i in range(len(self.stack) - 1, 0, -1):
+                if self.stack[i].tag == t:
+                    elem = self.stack[i]
+                    end_tag_start = self._off()
+                    gt = raw.find(">", end_tag_start)
+                    elem.end = (gt + 1) if gt != -1 else len(raw)
+                    del self.stack[i:]
+                    return
+
+        def handle_data(self, data):
+            if data:
+                self.stack[-1].text_parts.append(data)
+
+        def handle_entityref(self, name):
+            self.stack[-1].text_parts.append(f"&{name};")
+
+        def handle_charref(self, name):
+            self.stack[-1].text_parts.append(f"&#{name};")
+
+    parser = TreeParser()
+    try:
+        parser.feed(raw)
+        parser.close()
+    except Exception:
+        pass
+    for leftover in parser.stack[1:]:
+        if leftover.end <= leftover.start:
+            leftover.end = len(raw)
+    return root
+
+
+def _find_body_elem(root):
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.tag == "body":
+            return node
+        stack.extend(reversed(node.children))
+    return root
+
+
+def _is_post_like(elem):
+    return bool(_POST_CLASSES & elem.classes) or elem.tag == "article"
+
+
+def _is_header_elem(elem, at_start=False):
+    if elem.tag in {"header", "h1"}:
+        return True
+    if _HEADER_CLASSES & elem.classes:
+        return True
+    if at_start and elem.tag in {"h2", "h3"}:
+        return True
+    if at_start and elem.tag == "p" and ({"byline", "subtitle", "meta", "date"} & elem.classes):
+        return True
+    return False
+
+
+def _is_footer_elem(elem):
+    if elem.tag == "footer":
+        return True
+    if _FOOTER_CLASSES & elem.classes:
+        return True
+    text = elem.text
+    if text and _SOURCE_LINE_RE.match(text):
+        return True
+    if text and _THE_END_RE.search(text) and len(text) <= 80:
+        return True
+    return False
+
+
+def _direct_block_children(elem):
+    return [c for c in elem.children if c.tag in _BLOCK_TAGS]
+
+
+def _unwrap_content_root(elem):
+    current = elem
+    for _ in range(4):
+        kids = _direct_block_children(current)
+        if len(kids) != 1:
+            break
+        only = kids[0]
+        if only.tag not in _WRAPPER_TAGS:
+            break
+        if _is_post_like(only) or _is_header_elem(only) or _is_footer_elem(only):
+            break
+        current = only
+    return current
+
+
+def _collect_post_like_units(elem, body_start, body_end):
+    found = []
+
+    def walk(node):
+        for child in node.children:
+            if child.start < body_start or child.end > body_end:
+                if child.children:
+                    walk(child)
+                continue
+            if _is_post_like(child) and child.end > child.start:
+                found.append(child)
+                continue
+            walk(child)
+
+    walk(elem)
+    found.sort(key=lambda e: e.start)
+    # Keep outermost post-like blocks only.
+    outermost = []
+    for item in found:
+        if outermost and item.start >= outermost[-1].start and item.end <= outermost[-1].end:
+            continue
+        outermost.append(item)
+    return outermost
+
+
+def _body_region_children(content_root):
+    kids = _direct_block_children(content_root)
+    if not kids:
+        return [], content_root.start, content_root.end
+
+    header_end_idx = 0
+    saw_title = False
+    while header_end_idx < len(kids):
+        kid = kids[header_end_idx]
+        at_start = header_end_idx == 0 or saw_title
+        if _is_header_elem(kid, at_start=at_start and not saw_title):
+            saw_title = True
+            header_end_idx += 1
+            continue
+        if saw_title and kid.tag in {"h2", "p"} and (
+            {"byline", "subtitle", "meta", "date"} & kid.classes or kid.tag == "h2"
+        ):
+            header_end_idx += 1
+            continue
+        break
+
+    footer_start_idx = len(kids)
+    while footer_start_idx > header_end_idx:
+        kid = kids[footer_start_idx - 1]
+        if _is_footer_elem(kid):
+            footer_start_idx -= 1
+            continue
+        break
+
+    body_kids = kids[header_end_idx:footer_start_idx]
+    region_start = kids[header_end_idx].start if header_end_idx < len(kids) else (
+        kids[header_end_idx - 1].end if header_end_idx else content_root.start
+    )
+    if footer_start_idx < len(kids):
+        region_end = kids[footer_start_idx].start
+    elif body_kids:
+        region_end = body_kids[-1].end
+    else:
+        region_end = content_root.end
+    return body_kids, region_start, region_end
+
+
+def find_story_insertion_slots(raw):
+    """Return sorted insertion offsets inside the story body."""
+    root = _parse_story_tree(raw)
+    body = _find_body_elem(root)
+    content_root = _unwrap_content_root(body)
+    body_kids, region_start, region_end = _body_region_children(content_root)
+
+    post_units = _collect_post_like_units(content_root, region_start, region_end)
+    if len(post_units) >= 2:
+        units = post_units
+        # Include intro/outro body blocks that sit outside the post/turn units.
+        extras = []
+        for kid in body_kids:
+            if kid.end <= post_units[0].start or kid.start >= post_units[-1].end:
+                extras.append(kid)
+        units = sorted(extras + post_units, key=lambda e: e.start)
+    else:
+        units = [k for k in body_kids if not _is_footer_elem(k) and not _is_header_elem(k)]
+
+    slots = []
+    for unit in units:
+        if unit.end > unit.start and region_start <= unit.end <= region_end + 1:
+            slots.append(unit.end)
+
+    if not slots:
+        fallback = region_end if region_end > region_start else (
+            body.end if body.tag == "body" else len(raw)
+        )
+        # Prefer inserting just before a trailing footer/body close.
+        close_body = re.search(r"</body>", raw, re.I)
+        if close_body and fallback >= close_body.start():
+            fallback = close_body.start()
+        slots = [fallback]
+    # Unique, stable order
+    uniq = []
+    for off in slots:
+        if not uniq or uniq[-1] != off:
+            uniq.append(off)
+    return uniq
+
+
+def choose_spread_slot_indexes(photo_count, slot_count):
+    """Pick evenly spaced slot indexes for photo_count photos across slot_count slots."""
+    if photo_count <= 0:
+        return []
+    if slot_count <= 0:
+        return [0] * photo_count
+    if photo_count == 1:
+        return [max(0, (slot_count - 1) // 2)]
+    indexes = []
+    for i in range(photo_count):
+        if photo_count <= slot_count:
+            idx = int((i + 1) * slot_count / (photo_count + 1))
+            idx = min(slot_count - 1, max(0, idx))
+        else:
+            idx = min(slot_count - 1, (i * slot_count) // photo_count)
+        indexes.append(idx)
+    return indexes
+
+
 def add_images_to_html_file(html_path, photo_paths):
     html_path = expand_path(html_path)
     if not html_path or not os.path.isfile(html_path) or not photo_paths:
         return 0
     html_dir = os.path.dirname(html_path)
     raw = pathlib.Path(html_path).read_text(encoding="utf-8", errors="ignore")
+
     figures = []
     for p in photo_paths:
-        if p.startswith(("http://", "https://")):
-            src = p
-        else:
-            abs_p = expand_path(p)
-            try:
-                rel = os.path.relpath(abs_p, html_dir)
-                src = rel.replace(os.sep, "/") if not rel.startswith("../../../../") else ("file://" + urllib.parse.quote(abs_p))
-            except ValueError:
-                src = "file://" + urllib.parse.quote(abs_p)
-        figures.append(f'  <figure class="story-added-photo"><img src="{src}" loading="lazy" /></figure>')
-    snippet = "\n".join(figures) + "\n"
-    if 'class="story-gallery-insert"' in raw:
-        updated = re.sub(
-            r'(<section class="story-gallery-insert">.*?)(</section>)',
-            lambda m: m.group(1) + snippet + m.group(2),
-            raw,
-            count=1,
-            flags=re.I | re.S,
-        )
-    else:
-        block = f'\n<section class="story-gallery-insert">\n{snippet}</section>\n'
-        if re.search(r"</body>", raw, re.I):
-            updated = re.sub(r"</body>", block + "</body>", raw, count=1, flags=re.I)
-        else:
-            updated = raw + block
+        src = _photo_src_for_html(p, html_dir)
+        dims = None if p.startswith(("http://", "https://")) else read_image_dimensions(p)
+        width = dims[0] if dims else None
+        height = dims[1] if dims else None
+        figures.append(photo_figure_html(src, width, height))
+
+    slots = find_story_insertion_slots(raw)
+    slot_indexes = choose_spread_slot_indexes(len(figures), len(slots))
+    grouped = {}
+    for fig, slot_idx in zip(figures, slot_indexes):
+        grouped.setdefault(slot_idx, []).append(fig)
+
+    updated = raw
+    for slot_idx in sorted(grouped.keys(), reverse=True):
+        offset = slots[min(slot_idx, len(slots) - 1)]
+        snippet = "\n" + "\n".join(grouped[slot_idx]) + "\n"
+        updated = updated[:offset] + snippet + updated[offset:]
+
+    updated = ensure_story_photo_styles(updated)
     pathlib.Path(html_path).write_text(updated, encoding="utf-8")
     return len(figures)
 
