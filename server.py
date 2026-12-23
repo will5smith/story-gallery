@@ -117,12 +117,42 @@ def serialize_story(s):
     out["has_pdf"] = bool(out["pdf_url"])
     out["has_html"] = bool(out["html_url"])
     out["language"] = detect_story_language(s)
-    gpaths = s.get("gallery_paths") or []
+    gpaths = list(s.get("gallery_paths") or [])
     gallery = []
-    for gp in gpaths:
-        u = file_to_url(gp)
+    seen_keys = set()
+
+    def _add_gallery_item(raw_p, html_dir=""):
+        if not raw_p:
+            return
+        rp = raw_p.strip()
+        if not rp or rp.startswith("data:"):
+            return
+        norm = normalize_img_key(rp, html_dir=html_dir)
+        if not norm:
+            return
+        key = norm if norm.startswith(("http://", "https://")) else os.path.basename(norm)
+        if norm in seen_keys or (key and key in seen_keys):
+            return
+        u = file_to_url(norm)
         if u:
-            gallery.append({"path": expand_path(gp), "url": u})
+            seen_keys.add(norm)
+            if key:
+                seen_keys.add(key)
+            gallery.append({"path": norm, "url": u})
+
+    for gp in gpaths:
+        _add_gallery_item(gp)
+
+    # Also include every unique <img> actually inside the HTML story so the photo strip never misses story photos
+    if hp and os.path.isfile(hp):
+        html_dir = os.path.dirname(hp)
+        try:
+            raw_html = pathlib.Path(hp).read_text(encoding="utf-8", errors="ignore")
+            for m_img in re.finditer(r'<img\b[^>]*\bsrc\s*=\s*(["\'])([^"\']+)\1', raw_html, re.I):
+                _add_gallery_item(m_img.group(2), html_dir=html_dir)
+        except Exception:
+            pass
+
     out["gallery"] = gallery
     out["gallery_paths"] = [g["path"] for g in gallery]
     return out
@@ -1055,41 +1085,76 @@ def _body_region_children(content_root):
 
 
 def find_story_insertion_slots(raw):
-    """Return sorted insertion offsets inside the story body."""
+    """Return sorted insertion offsets INSIDE story posts/paragraphs (never between post cards)."""
     root = _parse_story_tree(raw)
     body = _find_body_elem(root)
     content_root = _unwrap_content_root(body)
     body_kids, region_start, region_end = _body_region_children(content_root)
 
-    post_units = _collect_post_like_units(content_root, region_start, region_end)
-    if len(post_units) >= 2:
-        units = post_units
-        # Include intro/outro body blocks that sit outside the post/turn units.
-        extras = []
-        for kid in body_kids:
-            if kid.end <= post_units[0].start or kid.start >= post_units[-1].end:
-                extras.append(kid)
-        units = sorted(extras + post_units, key=lambda e: e.start)
-    else:
-        units = [k for k in body_kids if not _is_footer_elem(k) and not _is_header_elem(k)]
+    def _is_post_header(el):
+        cls = el.classes
+        if cls & {"post-header", "turn-header", "msg-header", "author", "post-meta", "meta"}:
+            return True
+        if el.tag in ("h1", "h2", "h3", "h4", "header"):
+            return True
+        return False
+
+    def _find_inner_content_container(post_el):
+        # Prefer explicit .post-content / .turn-body / .message-body child when present
+        for ch in post_el.children:
+            cls = ch.classes
+            if cls & {"post-content", "turn-content", "turn-body", "post-body", "message-body", "content", "entry-content"}:
+                return ch
+        return post_el
+
+    def _inner_slots_of_container(container):
+        inner = []
+        # Collect end offsets of paragraphs and block children inside the post content
+        for ch in container.children:
+            if _is_post_header(ch) or _is_footer_elem(ch) or _is_header_elem(ch):
+                continue
+            if ch.tag in ("p", "blockquote", "figure", "ul", "ol", "pre", "div", "section"):
+                if ch.end > ch.start:
+                    inner.append(ch.end)
+        if inner:
+            return inner
+        # If the container has plain text separated by <br><br> instead of <p> tags, use those breaks
+        seg = raw[container.start:container.end]
+        br_hits = [container.start + m.end() for m in re.finditer(r'(?:<br\s*/?>\s*){2,}', seg, re.I)]
+        if br_hits:
+            return br_hits
+        # Otherwise insert just before the closing tag of the container (still INSIDE the post)
+        close_m = re.search(rf"</{re.escape(container.tag)}\s*>$", seg, re.I)
+        if close_m:
+            return [container.start + close_m.start()]
+        return []
 
     slots = []
-    for unit in units:
-        if unit.end > unit.start and region_start <= unit.end <= region_end + 1:
-            slots.append(unit.end)
+    post_units = _collect_post_like_units(content_root, region_start, region_end)
+    if post_units:
+        for post_el in post_units:
+            container = _find_inner_content_container(post_el)
+            slots.extend(_inner_slots_of_container(container))
+    else:
+        # Non-post-card HTML: collect paragraph/block slots inside the main reading region
+        for kid in body_kids:
+            if _is_footer_elem(kid) or _is_header_elem(kid):
+                continue
+            if kid.end > kid.start and region_start <= kid.end <= region_end + 1:
+                slots.append(kid.end)
 
     if not slots:
         fallback = region_end if region_end > region_start else (
             body.end if body.tag == "body" else len(raw)
         )
-        # Prefer inserting just before a trailing footer/body close.
         close_body = re.search(r"</body>", raw, re.I)
         if close_body and fallback >= close_body.start():
             fallback = close_body.start()
         slots = [fallback]
-    # Unique, stable order
+
+    # Unique, sorted order
     uniq = []
-    for off in slots:
+    for off in sorted(slots):
         if not uniq or uniq[-1] != off:
             uniq.append(off)
     return uniq
@@ -1162,43 +1227,59 @@ def list_apple_photos_albums():
     return sorted(set(names), key=lambda x: x.lower())
 
 
-def get_apple_photos_album_items(album_name, limit=48):
+def get_apple_photos_album_items(album_name, limit=0, force_refresh=False):
     if not album_name:
         return []
     safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", album_name).strip("_") or "album"
     out_dir = os.path.join(AP_CACHE_DIR, safe_slug)
     os.makedirs(out_dir, exist_ok=True)
-    # Check if already cached
+    marker = os.path.join(out_dir, ".complete_all")
+
     existing = sorted(
         [
             os.path.join(out_dir, f)
             for f in os.listdir(out_dir)
-            if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".heic"))
+            if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
         ]
     )
-    if not existing:
+
+    need_export = force_refresh or (not existing) or (limit <= 0 and not os.path.isfile(marker))
+    if need_export:
+        # Clear stale partial cache before exporting full album
+        for fn in list(os.listdir(out_dir)):
+            fp = os.path.join(out_dir, fn)
+            if os.path.isfile(fp):
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
         esc_album = album_name.replace('\\', '\\\\').replace('"', '\\"')
         esc_dir = out_dir.replace('\\', '\\\\').replace('"', '\\"')
-        script = f"""
-        tell application "Photos"
-            set targetAlbum to first album whose name is "{esc_album}"
-            set allItems to media items of targetAlbum
-            set totalCount to count of allItems
+        if limit and limit > 0:
+            pick_block = f"""
             if totalCount > {int(limit)} then
                 set exportItems to items 1 thru {int(limit)} of allItems
             else
                 set exportItems to allItems
-            end if
+            end if"""
+        else:
+            pick_block = """
+            set exportItems to allItems"""
+        script = f"""
+        tell application "Photos"
+            set targetAlbum to first album whose name is "{esc_album}"
+            set allItems to media items of targetAlbum
+            set totalCount to count of allItems{pick_block}
             export exportItems to POSIX file "{esc_dir}" with using originals
         end tell
         """
-        subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=45)
+        subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=180)
         # Convert any HEIC files in cache to JPG so browsers render them cleanly
         for fn in list(os.listdir(out_dir)):
             if fn.lower().endswith(".heic"):
                 src_p = os.path.join(out_dir, fn)
                 dst_p = os.path.join(out_dir, os.path.splitext(fn)[0] + ".jpg")
-                subprocess.run(["sips", "-s", "format", "jpeg", src_p, "--out", dst_p], capture_output=True, timeout=20)
+                subprocess.run(["sips", "-s", "format", "jpeg", src_p, "--out", dst_p], capture_output=True, timeout=30)
                 if os.path.isfile(dst_p):
                     try:
                         os.remove(src_p)
@@ -1211,7 +1292,12 @@ def get_apple_photos_album_items(album_name, limit=48):
                 if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
             ]
         )
-    return [{"path": p, "url": file_to_url(p), "name": os.path.basename(p)} for p in existing[: int(limit)]]
+        if limit <= 0 and existing:
+            try:
+                pathlib.Path(marker).write_text(str(len(existing)), encoding="utf-8")
+            except OSError:
+                pass
+    return [{"path": p, "url": file_to_url(p), "name": os.path.basename(p)} for p in existing]
 
 
 def _char_to_html_pat(ch):
@@ -1266,6 +1352,7 @@ def remove_text_from_html_file(html_path, selected_text):
             return True
 
     return False
+
 
 class GalleryHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -1384,9 +1471,10 @@ class GalleryHandler(BaseHTTPRequestHandler):
         if path == "/api/apple-photos/album":
             qs = urllib.parse.parse_qs(parsed.query)
             album = (qs.get("name") or [""])[0]
-            limit = int((qs.get("limit") or ["48"])[0])
-            items = get_apple_photos_album_items(album, limit=limit)
-            return self.send_json({"album": album, "items": items})
+            limit = int((qs.get("limit") or ["0"])[0])
+            refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+            items = get_apple_photos_album_items(album, limit=limit, force_refresh=refresh)
+            return self.send_json({"album": album, "items": items, "total": len(items)})
 
         if path == "/api/stories":
             db = load_db()

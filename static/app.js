@@ -358,7 +358,7 @@
     const s = stories.find((x) => x.id === id);
     if (!s) return;
     activeReaderId = id;
-    activeFormat = s.has_pdf ? "pdf" : (s.has_html ? "html" : "photos");
+    activeFormat = s.has_html ? "html" : (s.has_pdf ? "pdf" : "photos");
     stripOpen = false;
     $("readerOverlay").classList.remove("hidden");
     syncReaderChrome(s);
@@ -462,6 +462,63 @@
   // Apple Photos Picker
   let apAlbums = [];
   let apSelectedPaths = new Set();
+  let apHideAdded = false;
+  let apCurrentItems = [];
+
+  const AP_SESSION_KEY = "sg_ap_added_by_story_v1";
+  function loadApSessionMap() {
+    try { return JSON.parse(sessionStorage.getItem(AP_SESSION_KEY) || "{}"); } catch (_) { return {}; }
+  }
+  function saveApSessionMap(map) {
+    try { sessionStorage.setItem(AP_SESSION_KEY, JSON.stringify(map)); } catch (_) {}
+  }
+  function _baseKey(p) {
+    const fn = String(p || "").split("/").pop().split("?")[0].toLowerCase();
+    return fn.replace(/\.[^.]+$/, "");
+  }
+  function getAddedKeysForActiveStory() {
+    const keys = new Set();
+    const sid = activeReaderId || "_global";
+    const sMap = loadApSessionMap();
+    (sMap[sid] || []).forEach((k) => keys.add(k));
+    // Also cross-check all photos already in the story's gallery/HTML
+    const activeStory = stories.find((x) => x.id === activeReaderId);
+    if (activeStory && Array.isArray(activeStory.gallery)) {
+      activeStory.gallery.forEach((g) => {
+        const gp = g.path || g.url || "";
+        if (gp) {
+          keys.add(gp);
+          const fn = gp.split("/").pop().split("?")[0].toLowerCase();
+          if (fn) keys.add(fn);
+          const bk = _baseKey(gp);
+          if (bk) keys.add(bk);
+        }
+      });
+    }
+    return keys;
+  }
+  function recordAddedApPhotos(paths) {
+    const sid = activeReaderId || "_global";
+    const sMap = loadApSessionMap();
+    const set = new Set(sMap[sid] || []);
+    paths.forEach((p) => {
+      set.add(p);
+      const fn = String(p).split("/").pop().toLowerCase();
+      if (fn) set.add(fn);
+      const bk = _baseKey(p);
+      if (bk) set.add(bk);
+    });
+    sMap[sid] = [...set];
+    saveApSessionMap(sMap);
+  }
+  function isApItemAlreadyAdded(item, addedKeys) {
+    if (addedKeys.has(item.path)) return true;
+    const fn = (item.name || "").toLowerCase();
+    if (fn && addedKeys.has(fn)) return true;
+    const bk = _baseKey(item.name || item.path);
+    if (bk && addedKeys.has(bk)) return true;
+    return false;
+  }
 
   async function openApplePhotosPicker() {
     apSelectedPaths = new Set();
@@ -495,7 +552,7 @@
     if (!best && apAlbums.length) best = apAlbums[0];
     if (best) {
       $("apAlbumSelect").value = best;
-      loadApAlbum(best);
+      loadApAlbum(best, false);
     } else {
       $("apGridWrap").innerHTML = '<div class="ap-status">No Apple Photos albums found.</div>';
     }
@@ -509,36 +566,77 @@
     if (prev && filtered.includes(prev)) $("apAlbumSelect").value = prev;
   }
 
-  async function loadApAlbum(albumName) {
+  function renderApGrid() {
+    const items = apCurrentItems || [];
+    if (!items.length) return;
+    const addedKeys = getAddedKeysForActiveStory();
+    let addedCount = 0;
+    const decorated = items.map((it) => {
+      const added = isApItemAlreadyAdded(it, addedKeys);
+      if (added) addedCount++;
+      return { ...it, added };
+    });
+    const visible = apHideAdded ? decorated.filter((it) => !it.added) : decorated;
+
+    const metaBar = `
+      <div class="ap-meta-bar">
+        <span>${items.length} photos in album${addedCount ? ` · <strong>${addedCount}</strong> already added` : ""}</span>
+        ${addedCount ? `<label class="ap-hide-toggle"><input type="checkbox" id="apHideAddedChk" ${apHideAdded ? "checked" : ""}/> Hide already added</label>` : ""}
+      </div>`;
+
+    const gridHtml = visible.length
+      ? `<div class="ap-grid">${visible.map((it) => {
+          const isSel = apSelectedPaths.has(it.path);
+          return `
+        <div class="ap-tile${it.added ? " already-added" : ""}${isSel ? " selected" : ""}" data-path="${esc(it.path)}">
+          <img src="${esc(it.url)}" loading="lazy" />
+          ${it.added ? '<div class="ap-added-badge">Added ✓</div>' : ""}
+          <div class="ap-check">✓</div>
+        </div>`;
+        }).join("")}</div>`
+      : `<div class="ap-status">All ${items.length} photos in this album have already been added to this story.</div>`;
+
+    $("apGridWrap").innerHTML = metaBar + gridHtml;
+
+    const chk = $("apHideAddedChk");
+    if (chk) {
+      chk.onchange = () => {
+        apHideAdded = chk.checked;
+        renderApGrid();
+      };
+    }
+
+    $("apGridWrap").querySelectorAll(".ap-tile").forEach((tile) => {
+      tile.onclick = () => {
+        const p = tile.dataset.path;
+        if (apSelectedPaths.has(p)) {
+          apSelectedPaths.delete(p);
+          tile.classList.remove("selected");
+        } else {
+          apSelectedPaths.add(p);
+          tile.classList.add("selected");
+        }
+        syncApSelectedBtn();
+      };
+    });
+  }
+
+  async function loadApAlbum(albumName, forceRefresh = false) {
     if (!albumName) return;
     apSelectedPaths = new Set();
+    apCurrentItems = [];
     syncApSelectedBtn();
-    $("apGridWrap").innerHTML = `<div class="ap-status">Loading photos from “${esc(albumName)}”…</div>`;
+    $("apGridWrap").innerHTML = `<div class="ap-status">Loading all photos from “${esc(albumName)}”… (first load may take a moment for large albums)</div>`;
     try {
-      const data = await api(`/api/apple-photos/album?name=${encodeURIComponent(albumName)}&limit=48`);
+      const qs = `name=${encodeURIComponent(albumName)}&limit=0${forceRefresh ? "&refresh=1" : ""}`;
+      const data = await api(`/api/apple-photos/album?${qs}`);
       const items = data.items || [];
       if (!items.length) {
         $("apGridWrap").innerHTML = `<div class="ap-status">No photos found in “${esc(albumName)}”.</div>`;
         return;
       }
-      $("apGridWrap").innerHTML = `<div class="ap-grid">${items.map((it) => `
-        <div class="ap-tile" data-path="${esc(it.path)}">
-          <img src="${esc(it.url)}" loading="lazy" />
-          <div class="ap-check">✓</div>
-        </div>`).join("")}</div>`;
-      $("apGridWrap").querySelectorAll(".ap-tile").forEach((tile) => {
-        tile.onclick = () => {
-          const p = tile.dataset.path;
-          if (apSelectedPaths.has(p)) {
-            apSelectedPaths.delete(p);
-            tile.classList.remove("selected");
-          } else {
-            apSelectedPaths.add(p);
-            tile.classList.add("selected");
-          }
-          syncApSelectedBtn();
-        };
-      });
+      apCurrentItems = items;
+      renderApGrid();
     } catch (err) {
       $("apGridWrap").innerHTML = `<div class="ap-status">Error loading album: ${esc(err.message)}</div>`;
     }
@@ -557,17 +655,18 @@
   $("readerApplePhotosBtn").addEventListener("click", openApplePhotosPicker);
   $("apClose").addEventListener("click", closeApplePhotosPicker);
   $("apCancel").addEventListener("click", closeApplePhotosPicker);
-  $("apAlbumSelect").addEventListener("change", () => loadApAlbum($("apAlbumSelect").value));
-  $("apRefreshBtn").addEventListener("click", () => loadApAlbum($("apAlbumSelect").value));
+  $("apAlbumSelect").addEventListener("change", () => loadApAlbum($("apAlbumSelect").value, false));
+  $("apRefreshBtn").addEventListener("click", () => loadApAlbum($("apAlbumSelect").value, true));
   $("apAlbumFilter").addEventListener("input", (e) => {
     renderApAlbumOptions(e.target.value);
-    if ($("apAlbumSelect").value) loadApAlbum($("apAlbumSelect").value);
+    if ($("apAlbumSelect").value) loadApAlbum($("apAlbumSelect").value, false);
   });
   $("apAddSelectedBtn").addEventListener("click", async () => {
     const paths = [...apSelectedPaths];
     if (!paths.length) return;
     $("apAddSelectedBtn").disabled = true;
     await addPhotosToActiveStory(paths);
+    recordAddedApPhotos(paths);
     closeApplePhotosPicker();
   });
 

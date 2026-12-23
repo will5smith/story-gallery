@@ -80,6 +80,33 @@ BLOCK_STORY = """<!DOCTYPE html>
 </html>
 """
 
+POST_CONTENT_STORY = """<!DOCTYPE html>
+<html>
+<head><title>Forum Story</title></head>
+<body>
+  <header><h1>Night Train</h1></header>
+  <div class="post">
+    <div class="post-header">Mina</div>
+    <div class="post-content">
+      <p>First paragraph inside the opening post.</p>
+      <p>Second paragraph inside the opening post.</p>
+      <p>Third paragraph inside the opening post.</p>
+    </div>
+  </div>
+  <div class="turn">
+    <div class="turn-header">Arun</div>
+    <div class="post-content">
+      <p>First paragraph inside the reply turn.</p>
+      <p>Second paragraph inside the reply turn.</p>
+      <p>Third paragraph inside the reply turn.</p>
+    </div>
+  </div>
+  <p>THE-END</p>
+  <div class="meta">Source: collected notes</div>
+</body>
+</html>
+"""
+
 SHORT_STORY = """<!DOCTYPE html>
 <html>
 <body>
@@ -218,10 +245,32 @@ class SprinklePhotosTests(unittest.TestCase):
         self.assertGreater(positions[0], html.find("Night Train"))
         self.assertLess(positions[1], html.find("THE-END"))
         self.assertLess(positions[1], html.find('class="meta"'))
-        # At least one photo should land between the first and last blocks.
+        # Photos belong inside post/turn cards, not in the gaps between cards.
+        self.assertNotRegex(html, r'</div>\s*<figure class="story-added-photo')
         self.assertGreater(positions[0], html.find("First post"))
         self.assertLess(positions[0], html.find("Fifth post"))
         self.assertGreater(positions[1], html.find("Second turn"))
+
+    def test_photos_insert_inside_post_content(self):
+        added, html = self._add(
+            POST_CONTENT_STORY,
+            [("a.png", (1100, 640)), ("b.png", (640, 1100)), ("c.png", (900, 900))],
+        )
+        self.assertEqual(added, 3)
+        positions = figure_positions(html)
+        self.assertEqual(len(positions), 3)
+        self.assertNotRegex(html, r'</div>\s*<figure class="story-added-photo')
+        first_content = html.find('class="post-content"')
+        second_content = html.find('class="post-content"', first_content + 1)
+        first_close = html.find("</div>", html.find("Third paragraph inside the opening post."))
+        second_close = html.find("</div>", html.find("Third paragraph inside the reply turn."))
+        inside_first = [p for p in positions if first_content < p < first_close]
+        inside_second = [p for p in positions if second_content < p < second_close]
+        self.assertTrue(inside_first)
+        self.assertTrue(inside_second)
+        self.assertEqual(len(inside_first) + len(inside_second), 3)
+        self.assertIn("sg-photo-landscape", html)
+        self.assertIn("sg-photo-portrait", html)
 
     def test_short_story_keeps_photo_before_end(self):
         added, html = self._add(SHORT_STORY, [("one.png", (800, 500))])
@@ -244,6 +293,35 @@ class SprinklePhotosTests(unittest.TestCase):
         self.assertEqual(added, 1)
         self.assertIn("sg-photo-small", html)
         self.assertIn("max-width:min(100%, 160px)", html)
+
+
+class SerializeGalleryTests(unittest.TestCase):
+    def test_serialize_story_merges_html_images(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        story_dir = tmp.name
+        html_path = os.path.join(story_dir, "story.html")
+        gallery_img = os.path.join(story_dir, "gallery.png")
+        html_img = os.path.join(story_dir, "inline.png")
+        write_png(gallery_img, 80, 40)
+        write_png(html_img, 40, 80)
+        pathlib.Path(html_path).write_text(
+            '<html><body><h1>Pics</h1><p>Hello</p><img src="inline.png" /><img src="gallery.png" /></body></html>',
+            encoding="utf-8",
+        )
+        story = {
+            "id": "story1",
+            "title": "Pics",
+            "html_path": html_path,
+            "gallery_paths": [gallery_img],
+            "cover_path": gallery_img,
+        }
+        out = server.serialize_story(story)
+        paths = out["gallery_paths"]
+        self.assertEqual(len(paths), 2)
+        self.assertTrue(any(p.endswith("gallery.png") for p in paths))
+        self.assertTrue(any(p.endswith("inline.png") for p in paths))
+        self.assertEqual(len(out["gallery"]), 2)
 
 
 if __name__ == "__main__":
