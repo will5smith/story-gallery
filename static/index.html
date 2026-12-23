@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Story Gallery</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=5" />
+  <link rel="icon" type="image/png" sizes="64x64" href="/static/favicon-64.png?v=5" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=5" />
+  <link rel="manifest" href="/static/manifest.json" />
+  <link rel="stylesheet" href="/static/app.css?v=6" />
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <!-- Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <span class="brand-icon">✿</span>
+          <span class="brand-title">Story Gallery</span>
+        </div>
+        <button class="icon-btn" id="themeToggle" title="Toggle Light / Dark Mode">☾</button>
+      </div>
+
+      <div class="sidebar-scroll">
+        <div class="nav-group">
+          <div class="nav-label">Library</div>
+          <button class="nav-item active" data-filter-type="library" data-filter-value="all">
+            <span class="nav-ico">⊞</span><span>All Stories</span><span class="nav-count" id="count-all">0</span>
+          </button>
+          <button class="nav-item" data-filter-type="library" data-filter-value="favorites">
+            <span class="nav-ico">♥</span><span>Favorites</span><span class="nav-count" id="count-fav">0</span>
+          </button>
+          <button class="nav-item" data-filter-type="library" data-filter-value="recent">
+            <span class="nav-ico">◷</span><span>Recently Read</span><span class="nav-count" id="count-recent">0</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-label">Reading Status</div>
+          <button class="nav-item" data-filter-type="status" data-filter-value="unread">
+            <span class="status-dot unread"></span><span>Unread</span><span class="nav-count" id="count-unread">0</span>
+          </button>
+          <button class="nav-item" data-filter-type="status" data-filter-value="reading">
+            <span class="status-dot reading"></span><span>Reading</span><span class="nav-count" id="count-reading">0</span>
+          </button>
+          <button class="nav-item" data-filter-type="status" data-filter-value="finished">
+            <span class="status-dot finished"></span><span>Finished</span><span class="nav-count" id="count-finished">0</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-label">Albums</div>
+          <div id="albumNav"></div>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-label">People</div>
+          <div id="actressNav"></div>
+        </div>
+        <div class="nav-group">
+          <div class="nav-label">Future</div>
+          <button class="nav-item" data-filter-type="backlog" data-filter-value="backlog">
+            <span class="nav-ico">◫</span><span>To Build Later</span><span class="nav-count" id="count-backlog">0</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main area -->
+    <main class="main-area">
+      <header class="toolbar">
+        <div class="toolbar-left">
+          <button class="icon-btn mobile-only" id="sidebarToggle" title="Toggle Sidebar">☰</button>
+          <h1 class="view-title" id="viewTitle">All Stories</h1>
+          <span class="view-sub" id="viewCount">0 stories</span>
+        </div>
+
+        <div class="toolbar-center">
+          <div class="zoom-control" title="Tile Size">
+            <span class="zoom-ico">−</span>
+            <input type="range" id="zoomSlider" min="150" max="360" value="250" />
+            <span class="zoom-ico">+</span>
+          </div>
+          <button class="pill-btn" id="aspectToggle" title="Toggle Portrait / Square / Full Fit">Portrait</button>
+        </div>
+
+        <div class="toolbar-right">
+          <div class="search-wrap">
+            <span class="search-ico">⌕</span>
+            <input type="search" id="searchInput" placeholder="Search stories, people, tags…" />
+          </div>
+          <select id="sortSelect" class="mac-select" title="Sort">
+            <option value="newest">Newest Added</option>
+            <option value="recent">Recently Read</option>
+            <option value="title">Title A–Z</option>
+            <option value="actress">Person A–Z</option>
+          </select>
+          <button class="pill-btn" id="syncBtn" title="Scan ~/StoryLibrary for newly added PDFs & HTMLs">↻ Sync</button>
+          <button class="pill-btn" id="privacyBtn" title="Privacy Blur / Lock (Press L)">🔒 Lock</button>
+          <button class="icon-btn" id="pinSetupBtn" title="Set / Change Passcode">🔑</button>
+          <button class="primary-btn" id="addStoryBtn">+ Add Story</button>
+        </div>
+      </header>
+
+      <section class="gallery-wrap" id="galleryWrap">
+        <div class="photo-grid" id="photoGrid"></div>
+        <div class="empty-state hidden" id="emptyState">
+          <div class="empty-ico">🖼</div>
+          <h2>No stories match this view</h2>
+          <p>Click <strong>+ Add Story</strong> or <strong>↻ Sync</strong> to import from <code>~/StoryLibrary</code>.</p>
+          <button class="primary-btn" id="emptyAddBtn">+ Add Story</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Full-Screen Story Reader Modal -->
+  <div class="reader-overlay hidden" id="readerOverlay">
+    <div class="reader-bar">
+      <div class="reader-bar-left">
+        <button class="reader-btn" id="readerClose" title="Close (Esc)">✕ Close</button>
+        <div class="reader-meta">
+          <div class="reader-title" id="readerTitle"></div>
+          <div class="reader-sub" id="readerSub"></div>
+        </div>
+      </div>
+
+      <div class="reader-bar-center">
+        <div class="segmented" id="formatSwitch">
+          <button class="seg-btn" data-fmt="pdf" id="segPdf">PDF</button>
+          <button class="seg-btn" data-fmt="html" id="segHtml">HTML</button>
+          <button class="seg-btn" data-fmt="photos" id="segPhotos">Photos</button>
+        </div>
+        <select id="readerStatus" class="mac-select compact" title="Reading Status">
+          <option value="unread">Unread</option>
+          <option value="reading">Reading</option>
+          <option value="finished">Finished</option>
+        </select>
+      </div>
+
+      <div class="reader-bar-right">
+        <button class="reader-btn" id="readerAddPhotoBtn" title="Upload photos from your computer">+ Add Photo</button>
+          <button class="reader-btn" id="readerApplePhotosBtn" title="Add photos from Apple Photos">📷 Apple Photos</button>
+          <button class="reader-btn" id="stripToggleBtn" title="Toggle Bottom Photo Strip">▤ Strip</button>
+        <button class="reader-btn" id="readerFav" title="Favorite">♡</button>
+        <button class="reader-btn" id="readerPrev" title="Previous Story (←)">←</button>
+        <button class="reader-btn" id="readerNext" title="Next Story (→)">→</button>
+        <button class="reader-btn" id="readerNewTab" title="Open in Browser Tab">↗ Tab</button>
+        <button class="reader-btn" id="readerReveal" title="Reveal File in Finder">Finder</button>
+        <button class="reader-btn" id="readerEdit" title="Edit Story">Edit</button>
+        <button class="reader-btn" id="readerLockBtn" title="Quick Privacy Lock (L)">🔒</button>
+      </div>
+    </div>
+
+    <div class="reader-body">
+      <iframe id="readerFrame" class="reader-frame" title="Story Reader"></iframe>
+      <div id="readerPhotosView" class="reader-photos-view hidden"></div>
+    </div>
+
+    <!-- Collapsible Bottom Photo Strip -->
+    <div class="photo-strip-bar hidden" id="photoStripBar">
+      <div class="photo-strip-track" id="photoStripTrack"></div>
+    </div>
+  </div>
+
+  <!-- Full-Screen Photo Lightbox -->
+  <div class="lightbox-overlay hidden" id="lightboxOverlay">
+    <div class="lightbox-top">
+      <span id="lightboxCounter">1 / 1</span>
+      <div class="lightbox-actions">
+        <button class="reader-btn" id="lightboxSetCover">Set as Cover</button>
+        <button class="reader-btn danger-lite" id="lightboxRemovePhoto">Remove Photo</button>
+        <button class="reader-btn" id="lightboxClose">✕ Close</button>
+      </div>
+    </div>
+    <button class="lightbox-nav prev" id="lightboxPrev">‹</button>
+    <img id="lightboxImg" alt="Story photo" />
+    <button class="lightbox-nav next" id="lightboxNext">›</button>
+  </div>
+
+  <!-- Privacy Lock Overlay -->
+  <div class="privacy-overlay hidden" id="privacyOverlay">
+    <div class="privacy-card">
+      <div class="privacy-icon">🔒</div>
+      <h2 id="privacyHeading">Gallery Locked</h2>
+      <p id="privacySub">Press <strong>L</strong> or click Unlock to resume.</p>
+      <form id="unlockForm" class="unlock-form hidden">
+        <input type="password" id="unlockPinInput" inputmode="numeric" placeholder="Enter passcode…" autocomplete="off" />
+        <button type="submit" class="primary-btn">Unlock</button>
+      </form>
+      <div class="form-error hidden" id="unlockError"></div>
+      <button class="primary-btn" id="quickUnlockBtn">Unlock</button>
+    </div>
+  </div>
+
+  <!-- Passcode Setup Modal -->
+  <div class="modal-overlay hidden" id="pinModalOverlay">
+    <div class="modal-card small-modal">
+      <div class="modal-header">
+        <h2>Privacy Passcode</h2>
+        <button class="icon-btn" id="pinModalClose">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="hint-text">Press <strong>L</strong> anywhere to instantly blur &amp; lock Story Gallery. Set an optional local passcode below to require a PIN before unlocking.</p>
+        <label class="field">
+          <span>New Passcode (4–12 characters)</span>
+          <input type="password" id="newPinInput" placeholder="Leave blank to use instant blur only" autocomplete="off" />
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="danger-btn" id="clearPinBtn">Remove PIN</button>
+          <div class="spacer"></div>
+          <button type="button" class="secondary-btn" id="pinCancelBtn">Cancel</button>
+          <button type="button" class="primary-btn" id="savePinBtn">Save PIN</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add / Edit Story Modal -->
+  <div class="modal-overlay hidden" id="editorOverlay">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="editorHeading">Add Story</h2>
+        <button class="icon-btn" id="editorClose">✕</button>
+      </div>
+
+      <form id="storyForm" class="modal-body">
+        <input type="hidden" id="editId" />
+
+        <div class="form-split">
+          <div class="cover-column">
+            <div class="cover-dropzone" id="coverDropzone">
+              <img id="coverPreview" class="hidden" alt="Cover preview" />
+              <div class="cover-placeholder" id="coverPlaceholder">
+                <div class="drop-ico">🖼</div>
+                <div>Drop cover photo here</div>
+                <small>or use Upload / Browse Mac</small>
+              </div>
+            </div>
+            <div class="btn-row">
+              <label class="secondary-btn file-label">
+                Upload
+                <input type="file" id="coverFileInput" accept="image/*" hidden />
+              </label>
+              <button type="button" class="secondary-btn" id="pickCoverBtn">Browse…</button>
+            </div>
+            <input type="text" id="coverPathInput" class="path-input" placeholder="Local image path (optional)" />
+          </div>
+
+          <div class="fields-column">
+            <label class="field">
+              <span>Title *</span>
+              <input type="text" id="titleInput" required placeholder="e.g. Anushka Complete Story" />
+            </label>
+
+            <div class="field-row">
+              <label class="field">
+                <span>Person / Actress</span>
+                <input type="text" id="actressInput" list="actressDatalist" placeholder="e.g. Anushka Shetty" />
+                <datalist id="actressDatalist"></datalist>
+              </label>
+              <label class="field">
+                <span>Album</span>
+                <input type="text" id="albumInput" list="albumDatalist" placeholder="e.g. Telugu PDFs" />
+                <datalist id="albumDatalist"></datalist>
+              </label>
+            </div>
+
+            <div class="field">
+              <span>PDF Story File</span>
+              <div class="file-picker-row">
+                <input type="text" id="pdfPathInput" placeholder="~/StoryLibrary/Actresses/.../story.pdf" />
+                <label class="secondary-btn file-label">
+                  Upload
+                  <input type="file" id="pdfFileInput" accept="application/pdf,.pdf" hidden />
+                </label>
+                <button type="button" class="secondary-btn" id="pickPdfBtn">Browse…</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <span>HTML Story File (optional, or use instead of PDF)</span>
+              <div class="file-picker-row">
+                <input type="text" id="htmlPathInput" placeholder="~/StoryLibrary/Actresses/.../story.html" />
+                <label class="secondary-btn file-label">
+                  Upload
+                  <input type="file" id="htmlFileInput" accept="text/html,.html,.htm" hidden />
+                </label>
+                <button type="button" class="secondary-btn" id="pickHtmlBtn">Browse…</button>
+              </div>
+            </div>
+
+            <div class="field-row">
+              <label class="field">
+                <span>Tags (comma-separated)</span>
+                <input type="text" id="tagsInput" placeholder="Telugu, Complete, Favorite" />
+              </label>
+              <label class="field">
+                <span>Status</span>
+                <select id="statusInput" class="mac-select full">
+                  <option value="unread">Unread</option>
+                  <option value="reading">Reading</option>
+                  <option value="finished">Finished</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="field">
+              <span>Notes</span>
+              <textarea id="notesInput" rows="2" placeholder="Post numbers, arc summary, or notes…"></textarea>
+            </label>
+
+            <label class="checkbox-field">
+              <input type="checkbox" id="favInput" />
+              <span>Mark as Favorite</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Story Photo Strip Editor -->
+        <div class="gallery-editor">
+          <div class="gallery-editor-head">
+            <span>Story Photo Strip (<span id="editorGalleryCount">0</span>)</span>
+            <div class="gallery-editor-btns">
+              <label class="secondary-btn file-label">
+                + Upload Photos
+                <input type="file" id="galleryFilesInput" accept="image/*" multiple hidden />
+              </label>
+              <button type="button" class="secondary-btn" id="pickGalleryBtn">+ Browse Mac…</button>
+            </div>
+          </div>
+          <div class="gallery-editor-thumbs" id="editorGalleryThumbs"></div>
+        </div>
+
+        <div class="form-error hidden" id="formError"></div>
+
+        <div class="modal-footer">
+          <button type="button" class="danger-btn hidden" id="deleteStoryBtn">Delete Story</button>
+          <div class="spacer"></div>
+          <button type="button" class="secondary-btn" id="editorCancel">Cancel</button>
+          <button type="submit" class="primary-btn" id="saveStoryBtn">Save Story</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Apple Photos Picker Modal -->
+  <div class="modal-overlay hidden" id="applePhotosOverlay">
+    <div class="modal-card ap-modal-card">
+      <div class="modal-header">
+        <h2>Add from Apple Photos</h2>
+        <button class="icon-btn" id="apClose">✕</button>
+      </div>
+      <div class="ap-controls">
+        <select id="apAlbumSelect"></select>
+        <input type="search" id="apAlbumFilter" placeholder="Filter albums…" />
+        <button type="button" class="secondary-btn" id="apRefreshBtn">↻ Reload</button>
+      </div>
+      <div class="ap-grid-wrap" id="apGridWrap">
+        <div class="ap-status">Choose an Apple Photos album above.</div>
+      </div>
+      <div class="modal-footer">
+        <span id="apSelectedCount" style="color:var(--text-secondary);font-size:13px;">0 selected</span>
+        <div class="spacer"></div>
+        <button type="button" class="secondary-btn" id="apCancel">Cancel</button>
+        <button type="button" class="primary-btn" id="apAddSelectedBtn" disabled>Add Selected to Story</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast hidden" id="toast"></div>
+
+  <input type="file" id="readerAddPhotosInput" accept="image/*" multiple hidden />
+  <script src="/static/app.js?v=7"></script>
+</body>
+</html>

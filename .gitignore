@@ -1,0 +1,12 @@
+# Personal / local app data
+data/
+uploads/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# OS / logs
+.DS_Store
+*.log
