@@ -2,12 +2,10 @@
   let stories = [];
   let filter = { type: "library", value: "all" };
   let searchQuery = "";
-  let sortBy = "random";
+  let sortBy = "actress-asc";
   let randomOrderMap = new Map();
-  let aspectMode = "portrait";
   let activeReaderId = null;
   let activeFormat = "pdf";
-  let stripOpen = false;
   let editorGallery = []; // [{path, url}]
   let lightboxItems = [];
   let lightboxIndex = 0;
@@ -132,22 +130,54 @@
     $("pinModalOverlay").classList.add("hidden");
   });
 
-  // Zoom & Aspect
-  const savedZoom = localStorage.getItem("sg-zoom") || "250";
-  $("zoomSlider").value = savedZoom;
-  document.documentElement.style.setProperty("--tile-size", `${savedZoom}px`);
-  $("zoomSlider").addEventListener("input", (e) => {
-    document.documentElement.style.setProperty("--tile-size", `${e.target.value}px`);
-    localStorage.setItem("sg-zoom", e.target.value);
-  });
-
-  $("aspectToggle").addEventListener("click", () => {
-    const modes = ["portrait", "square", "fit"];
-    aspectMode = modes[(modes.indexOf(aspectMode) + 1) % modes.length];
-    $("aspectToggle").textContent = { portrait: "Portrait", square: "Square", fit: "Full Fit" }[aspectMode];
-    const grid = $("photoGrid");
-    grid.classList.toggle("square-mode", aspectMode === "square");
-    grid.classList.toggle("fit-mode", aspectMode === "fit");
+  // Homepage card size: S / M / L / XL segmented pill (cards are always Portrait)
+  const HOME_SIZE_KEY = "sg_home_card_size";
+  const HOME_SIZE_PX = { 1: 160, 2: 205, 3: 250, 4: 330 }; // L = previous default (250px)
+  function legacyZoomToSize(raw) {
+    const px = parseFloat(raw);
+    if (!Number.isFinite(px)) return 3;
+    let best = 3;
+    let bestDiff = Infinity;
+    Object.keys(HOME_SIZE_PX).forEach((k) => {
+      const d = Math.abs(HOME_SIZE_PX[k] - px);
+      if (d < bestDiff) { bestDiff = d; best = Number(k); }
+    });
+    return best;
+  }
+  function applyHomeCardSize(value) {
+    let v = parseInt(value, 10);
+    if (!HOME_SIZE_PX[v]) v = 3;
+    document.documentElement.style.setProperty("--tile-size", HOME_SIZE_PX[v] + "px");
+    document.documentElement.dataset.homeCardSize = String(v);
+    $("homeCardSizeGroup").querySelectorAll(".size-pill-btn").forEach((b) => {
+      const on = b.dataset.size === String(v);
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+    return v;
+  }
+  (function initHomeCardSize() {
+    let v = null;
+    try {
+      const saved = localStorage.getItem(HOME_SIZE_KEY);
+      if (saved && HOME_SIZE_PX[parseInt(saved, 10)]) v = parseInt(saved, 10);
+      else {
+        const legacy = localStorage.getItem("sg-zoom");
+        if (legacy) v = legacyZoomToSize(legacy);
+      }
+    } catch (_) {}
+    applyHomeCardSize(v || 3);
+    // Homepage cards are permanently Portrait: drop any old square/fit preference.
+    try {
+      ["sg-aspect", "sg_aspect", "sg-aspect-mode"].forEach((k) => localStorage.removeItem(k));
+    } catch (_) {}
+    $("photoGrid").classList.remove("square-mode", "fit-mode");
+  })();
+  $("homeCardSizeGroup").addEventListener("click", (e) => {
+    const btn = e.target.closest(".size-pill-btn");
+    if (!btn) return;
+    const v = applyHomeCardSize(btn.dataset.size);
+    try { localStorage.setItem(HOME_SIZE_KEY, String(v)); } catch (_) {}
   });
 
   $("sidebarToggle").addEventListener("click", () => $("sidebar").classList.toggle("open"));
@@ -227,7 +257,68 @@
     renderSidebar();
     renderGrid();
     populateDatalists();
+    await syncReaderFromUrl();
   }
+
+  // --- URL <-> open story sync (so refresh keeps the current story open) -----
+  function readStoryFromUrl() {
+    const raw = (location.hash || "").replace(/^#/, "");
+    if (!raw) return null;
+    const params = new URLSearchParams(raw);
+    const id = params.get("story");
+    if (!id) return null;
+    return { id, fmt: params.get("fmt") || "" };
+  }
+
+  function storyHash(id, fmt) {
+    let h = "#story=" + encodeURIComponent(id);
+    if (fmt) h += "&fmt=" + encodeURIComponent(fmt);
+    return h;
+  }
+
+  function writeStoryUrl(id, fmt, mode) {
+    const url = location.pathname + location.search + (id ? storyHash(id, fmt) : "");
+    const state = { sgStory: id || null };
+    try {
+      if (mode === "push") history.pushState(state, "", url);
+      else history.replaceState(state, "", url);
+    } catch (_) {}
+  }
+
+  function formatAllowed(s, fmt) {
+    if (fmt === "html") return !!s.has_html;
+    if (fmt === "pdf") return !!s.has_pdf;
+    if (fmt === "photos") return true;
+    return false;
+  }
+
+  async function syncReaderFromUrl() {
+    const target = readStoryFromUrl();
+    if (!target) {
+      if (activeReaderId) closeReader({ fromHistory: true });
+      return;
+    }
+    const s = stories.find((x) => x.id === target.id);
+    if (!s) {
+      if (activeReaderId) closeReader({ fromHistory: true });
+      writeStoryUrl(null, null, "replace");
+      return;
+    }
+    if (activeReaderId === s.id) {
+      if (target.fmt && target.fmt !== activeFormat && formatAllowed(s, target.fmt)) {
+        activeFormat = target.fmt;
+        syncReaderChrome(s);
+        loadReaderView(s);
+        renderPhotosPanel(s);
+      }
+      return;
+    }
+    await openReader(s.id, { fromHistory: true, format: target.fmt });
+  }
+
+  window.addEventListener("popstate", () => { syncReaderFromUrl(); });
+  window.addEventListener("hashchange", () => { syncReaderFromUrl(); });
+
 
   function populateDatalists() {
     const albums = [...new Set(stories.map((s) => s.album).filter(Boolean))].sort();
@@ -321,8 +412,10 @@
       }
       if (sortBy === "recent") return (b.last_opened || 0) - (a.last_opened || 0) || b.created_at - a.created_at;
       if (sortBy === "title") return a.title.localeCompare(b.title);
-      if (sortBy === "actress-asc" || sortBy === "actress") return (a.actress || "zzz").localeCompare(b.actress || "zzz") || a.title.localeCompare(b.title);
-      if (sortBy === "actress-desc") return (b.actress || "").localeCompare(a.actress || "") || a.title.localeCompare(b.title);
+      if (sortBy === "actress-asc" || sortBy === "actress") return (displayCardActress(a) || "zzz").localeCompare(displayCardActress(b) || "zzz") || a.title.localeCompare(b.title);
+      if (sortBy === "actress-desc") return (displayCardActress(b) || "").localeCompare(displayCardActress(a) || "") || a.title.localeCompare(b.title);
+      if (sortBy === "photos-desc") return (b.gallery?.length || 0) - (a.gallery?.length || 0) || a.title.localeCompare(b.title);
+      if (sortBy === "photos-asc") return (a.gallery?.length || 0) - (b.gallery?.length || 0) || a.title.localeCompare(b.title);
       return (b.created_at || 0) - (a.created_at || 0);
     });
     return list;
@@ -335,15 +428,42 @@
     return filter.value;
   }
 
+  function normPersonName(str) {
+    return (str || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  }
+
+  function isMultiActressText(str) {
+    const s = (str || "").trim();
+    if (!s) return false;
+    if (s.toLowerCase() === "multiple") return true;
+    return /[,&/+]|\band\b/i.test(s);
+  }
+
+  function splitTitlePrefix(raw) {
+    const m = (raw || "").trim().match(/^(.+?)\s+[—–-]\s+(.+)$/);
+    return m ? { prefix: m[1].trim(), rest: m[2].trim() } : null;
+  }
+
+  function displayCardActress(s) {
+    const act = (s.actress || "").trim();
+    if (isMultiActressText(act)) return "Multiple";
+    const split = splitTitlePrefix(s.title);
+    if (split && isMultiActressText(split.prefix)) return "Multiple";
+    return act;
+  }
+
   function displayStoryTitle(s) {
     const raw = (s.title || "").trim();
     if (!raw) return "";
-    const idx = raw.indexOf(" — ");
-    if (idx > 0 && s.actress) {
-      const prefix = raw.slice(0, idx).trim().toLowerCase();
-      const act = s.actress.trim().toLowerCase();
-      if (prefix === act || prefix.includes(act) || act.includes(prefix)) {
-        return raw.slice(idx + 3).trim();
+    const split = splitTitlePrefix(raw);
+    if (split) {
+      const normPref = normPersonName(split.prefix);
+      const normAct = normPersonName(s.actress);
+      if (
+        isMultiActressText(split.prefix) ||
+        (normAct && (normPref === normAct || normPref.includes(normAct) || normAct.includes(normPref)))
+      ) {
+        return split.rest;
       }
     }
     return raw;
@@ -370,15 +490,18 @@
         const media = s.cover_url
           ? `<img src="${esc(s.cover_url)}" loading="lazy" alt="${esc(s.title)}" />`
           : `<div class="photo-fallback"><span>📖</span></div>`;
-        const subMeta = s.actress || "";
+        const subMeta = displayCardActress(s);
         return `
           <article class="photo-card" data-id="${esc(s.id)}">
             <div class="photo-media">
               ${media}
               <div class="card-hover-layer">
                 <div class="card-hover-top">
-                  <button class="card-action-btn ${s.favorite ? "is-fav" : ""}" data-action="fav">${s.favorite ? "♥" : "♡"}</button>
-                  <button class="card-action-btn" data-action="edit">✎</button>
+                  <span class="card-photo-count">${(s.gallery || []).length} ${(s.gallery || []).length === 1 ? "photo" : "photos"}</span>
+                  <div class="card-hover-actions">
+                    <button class="card-action-btn ${s.favorite ? "is-fav" : ""}" data-action="fav">${s.favorite ? "♥" : "♡"}</button>
+                    <button class="card-action-btn" data-action="edit">✎</button>
+                  </div>
                 </div>
                 <div class="card-hover-bottom">
                   <div class="hover-meta-col">
@@ -428,21 +551,29 @@
     populateDatalists();
     if (activeReaderId === updated.id) {
       syncReaderChrome(updated);
-      renderPhotoStrip(updated);
+      renderPhotosPanel(updated);
     }
   }
 
   // Reader + Photo Strip + Lightbox
-  async function openReader(id) {
+  async function openReader(id, opts = {}) {
     const s = stories.find((x) => x.id === id);
     if (!s) return;
+    const wasOpen = !!activeReaderId && !$("readerOverlay").classList.contains("hidden");
     activeReaderId = id;
     activeFormat = s.has_html ? "html" : (s.has_pdf ? "pdf" : "photos");
-    stripOpen = false;
+    if (opts.format && formatAllowed(s, opts.format)) activeFormat = opts.format;
+    // Opening from the homepage adds a history entry (so Back closes the reader);
+    // switching stories inside the reader or restoring from the URL replaces it.
+    if (opts.fromHistory || wasOpen) writeStoryUrl(id, activeFormat, "replace");
+    else writeStoryUrl(id, activeFormat, "push");
+    panelOpen = false;
+    panelTab = "story";
+    panelStoryId = null;
     $("readerOverlay").classList.remove("hidden");
     syncReaderChrome(s);
     loadReaderView(s);
-    renderPhotoStrip(s);
+    renderPhotosPanel(s);
 
     try {
       const res = await api(`/api/stories/${id}/opened`, { method: "POST" });
@@ -462,7 +593,6 @@
     $("segHtml").classList.toggle("hidden", !s.has_html);
     $("segPhotos").classList.remove("hidden");
     $("segPhotos").textContent = `Photos (${gLen})`;
-    $("stripToggleBtn").classList.remove("hidden");
 
     $("formatSwitch").querySelectorAll(".seg-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.fmt === activeFormat);
@@ -600,11 +730,17 @@
     }
   });
 
-  // Apple Photos Picker
+  // ---------------------------------------------------------------------------
+  // Right-hand Photos Panel (replaces the old bottom Photo Strip + Apple Photos modal)
+  // ---------------------------------------------------------------------------
   let apAlbums = [];
-  let apSelectedPaths = new Set();
   let apHideAdded = false;
   let apCurrentItems = [];
+  let panelOpen = false;
+  let panelTab = "story"; // default tab; remembered while the reader stays open
+  let panelStoryId = null; // story the Apple Photos tab was last prepared for
+  let panelApAdding = new Set();
+  let lightboxSource = "story"; // "story" (gallery photos) or "apple" (album photos)
 
   const AP_SESSION_KEY = "sg_ap_added_by_story_v1";
   function loadApSessionMap() {
@@ -661,155 +797,355 @@
     return false;
   }
 
-  async function openApplePhotosPicker() {
-    apSelectedPaths = new Set();
-    syncApSelectedBtn();
-    $("applePhotosOverlay").classList.remove("hidden");
-    $("apAlbumFilter").value = "";
-    $("apGridWrap").innerHTML = '<div class="ap-status">Loading Apple Photos albums…</div>';
+  function isPhotosPanelOpen() {
+    return panelOpen && !$("photosPanel").classList.contains("hidden");
+  }
 
+  function syncPhotosPanelChrome() {
+    const btn = $("readerPhotosPanelBtn");
+    btn.classList.toggle("is-active", panelOpen);
+    btn.setAttribute("aria-pressed", panelOpen ? "true" : "false");
+    $("readerBody").classList.toggle("panel-open", panelOpen);
+    $("photosPanel").classList.toggle("hidden", !panelOpen);
+    $("panelTabApple").classList.toggle("active", panelTab === "apple");
+    $("panelTabStory").classList.toggle("active", panelTab === "story");
+    $("panelApplePane").classList.toggle("hidden", panelTab !== "apple");
+    $("panelStoryPane").classList.toggle("hidden", panelTab !== "story");
+  }
+
+  function renderPhotosPanel(s) {
+    const story = s || stories.find((x) => x.id === activeReaderId);
+    syncPhotosPanelChrome();
+    if (!story) return;
+    const n = (story.gallery || []).length;
+    $("panelTabStory").textContent = "Story Photos (" + n + ")";
+    renderPanelStoryPhotos(story);
+    if (panelOpen && panelTab === "apple" && apCurrentItems.length) renderPanelApGrid();
+  }
+
+  async function openPhotosPanel(tab) {
+    if (tab) panelTab = tab;
+    panelOpen = true;
+    const s = stories.find((x) => x.id === activeReaderId);
+    renderPhotosPanel(s);
+    if (panelTab === "apple") await preparePanelApplePhotos(s);
+  }
+
+  function closePhotosPanel() {
+    panelOpen = false;
+    syncPhotosPanelChrome();
+  }
+
+  function togglePhotosPanel() {
+    if (!activeReaderId) return;
+    if (panelOpen) closePhotosPanel();
+    else openPhotosPanel("story");
+  }
+
+  async function setPhotosPanelTab(tab) {
+    panelTab = tab === "story" ? "story" : "apple";
+    const s = stories.find((x) => x.id === activeReaderId);
+    renderPhotosPanel(s);
+    if (panelTab === "apple") await preparePanelApplePhotos(s);
+  }
+
+  // --- Apple Photos tab -------------------------------------------------------
+  function matchAlbumForStory(s) {
+    if (!s || !apAlbums.length) return "";
+    if (displayCardActress(s) === "Multiple") return "";
+    const actress = (s.actress || "").trim().toLowerCase();
+    if (!actress) return "";
+    const exact = apAlbums.find((a) => a.toLowerCase() === actress);
+    if (exact) return exact;
+    const partial = apAlbums.find((a) => {
+      const al = a.toLowerCase();
+      return al.includes(actress) || (al.length >= 3 && actress.includes(al));
+    });
+    if (partial) return partial;
+    const firstWord = actress.split(/\s+/)[0];
+    if (firstWord.length >= 3) {
+      const fm = apAlbums.find((a) => a.toLowerCase().includes(firstWord));
+      if (fm) return fm;
+    }
+    return "";
+  }
+
+  function renderPanelAlbumOptions(selected) {
+    const sel = $("panelApAlbumSelect");
+    sel.innerHTML =
+      '<option value="">Choose an album…</option>' +
+      apAlbums.map((a) => '<option value="' + esc(a) + '">' + esc(a) + "</option>").join("");
+    sel.value = selected && apAlbums.includes(selected) ? selected : "";
+  }
+
+  async function preparePanelApplePhotos(s) {
+    if (!s) return;
+    if (panelStoryId === s.id && (apAlbums.length || $("panelApAlbumSelect").options.length)) return;
+    panelStoryId = s.id;
+    apCurrentItems = [];
+    apLoadedAlbum = "";
+    $("panelApScroll").innerHTML = '<div class="ap-status">Loading Apple Photos albums…</div>';
+    $("panelApFooter").innerHTML = "";
     if (!apAlbums.length) {
       try {
         const data = await api("/api/apple-photos/albums");
-        apAlbums = data.albums || [];
+        apAlbums = (data.albums || []).map((a) => (typeof a === "string" ? a : a && a.name)).filter(Boolean);
       } catch (err) {
-        $("apGridWrap").innerHTML = '<div class="ap-status">Could not read Apple Photos albums.</div>';
+        $("panelApScroll").innerHTML = '<div class="ap-status">Could not read Apple Photos albums.</div>';
         return;
       }
     }
-
-    const activeStory = stories.find((x) => x.id === activeReaderId);
-    const actress = ((activeStory && activeStory.actress) || "").toLowerCase();
-    renderApAlbumOptions("");
-
-    let best = "";
-    if (actress) {
-      const firstWord = actress.split(/\s+/)[0];
-      best = apAlbums.find((a) => a.toLowerCase() === actress)
-        || apAlbums.find((a) => a.toLowerCase().includes(actress) || actress.includes(a.toLowerCase()))
-        || (firstWord.length >= 4 ? apAlbums.find((a) => a.toLowerCase().includes(firstWord)) : "")
-        || "";
+    if (panelStoryId !== s.id || activeReaderId !== s.id) return;
+    if (!apAlbums.length) {
+      renderPanelAlbumOptions("");
+      $("panelApScroll").innerHTML = '<div class="ap-status">No Apple Photos albums found.</div>';
+      return;
     }
-    if (!best && apAlbums.length) best = apAlbums[0];
+    const best = matchAlbumForStory(s);
+    renderPanelAlbumOptions(best);
     if (best) {
-      $("apAlbumSelect").value = best;
-      loadApAlbum(best, false);
+      loadPanelApAlbum(best, false);
     } else {
-      $("apGridWrap").innerHTML = '<div class="ap-status">No Apple Photos albums found.</div>';
+      $("panelApScroll").innerHTML = '<div class="ap-status">Choose an Apple Photos album above.</div>';
     }
   }
 
-  function renderApAlbumOptions(q) {
-    const query = (q || "").trim().toLowerCase();
-    const filtered = query ? apAlbums.filter((a) => a.toLowerCase().includes(query)) : apAlbums;
-    const prev = $("apAlbumSelect").value;
-    $("apAlbumSelect").innerHTML = filtered.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`).join("");
-    if (prev && filtered.includes(prev)) $("apAlbumSelect").value = prev;
-  }
+  const AP_PAGE_SIZE = 24;
+  let apAlbumTotal = 0;
+  let apHasMore = false;
+  let apNextOffset = 0;
+  let apLoadedAlbum = "";
+  let apLoadingMore = false;
+  let apLoadSeq = 0; // bumps whenever a new album load starts, so stale responses are ignored
 
-  function renderApGrid() {
+  function apPlural(n) { return n === 1 ? "photo" : "photos"; }
+
+  function renderPanelApGrid() {
     const items = apCurrentItems || [];
     if (!items.length) return;
+    const wrap = $("panelApScroll");
+    const prevScroll = wrap.scrollTop;
     const addedKeys = getAddedKeysForActiveStory();
     let addedCount = 0;
-    const decorated = items.map((it) => {
+    const decorated = items.map((it, idx) => {
       const added = isApItemAlreadyAdded(it, addedKeys);
       if (added) addedCount++;
-      return { ...it, added };
+      return { ...it, added, idx };
     });
     const visible = apHideAdded ? decorated.filter((it) => !it.added) : decorated;
+    const total = Math.max(apAlbumTotal || 0, items.length);
 
-    const metaBar = `
-      <div class="ap-meta-bar">
-        <span>${items.length} photos in album${addedCount ? ` · <strong>${addedCount}</strong> already added` : ""}</span>
-        ${addedCount ? `<label class="ap-hide-toggle"><input type="checkbox" id="apHideAddedChk" ${apHideAdded ? "checked" : ""}/> Hide already added</label>` : ""}
-      </div>`;
+    wrap.innerHTML = visible.length
+      ? '<div class="panel-photo-grid" id="panelApGrid">' + visible.map((it) =>
+          '<div class="panel-photo-card ap-panel-card' + (it.added ? " already-added" : "") + '" data-path="' + esc(it.path) + '" data-apidx="' + it.idx + '" title="Click to zoom">' +
+          '<img src="' + esc(it.url) + '" loading="lazy" alt="' + esc(it.name || "Apple Photos photo") + '" />' +
+          (it.added ? '<div class="ap-added-badge">Added ✓</div>' : "") +
+          (it.added ? "" : '<button type="button" class="panel-add-btn" data-addpath="' + esc(it.path) + '" title="Add this photo to the story">+ Add to Story</button>') +
+          "</div>").join("") + "</div>"
+      : '<div class="ap-status">' + (apHasMore
+          ? "All " + items.length + " loaded photos have already been added to this story. Load more to see the rest of the album."
+          : "All " + items.length + " photos in this album have already been added to this story.") + "</div>";
+    wrap.scrollTop = prevScroll;
 
-    const gridHtml = visible.length
-      ? `<div class="ap-grid">${visible.map((it) => {
-          const isSel = apSelectedPaths.has(it.path);
-          return `
-        <div class="ap-tile${it.added ? " already-added" : ""}${isSel ? " selected" : ""}" data-path="${esc(it.path)}">
-          <img src="${esc(it.url)}" loading="lazy" />
-          ${it.added ? '<div class="ap-added-badge">Added ✓</div>' : ""}
-          <div class="ap-check">✓</div>
-        </div>`;
-        }).join("")}</div>`
-      : `<div class="ap-status">All ${items.length} photos in this album have already been added to this story.</div>`;
-
-    $("apGridWrap").innerHTML = metaBar + gridHtml;
-
-    const chk = $("apHideAddedChk");
-    if (chk) {
-      chk.onchange = () => {
-        apHideAdded = chk.checked;
-        renderApGrid();
-      };
+    let statusText = "Showing <strong>" + items.length + "</strong> of " + total + " " + apPlural(total);
+    if (apHideAdded && addedCount) {
+      statusText = "Showing <strong>" + visible.length + "</strong> of " + total + " " + apPlural(total) + " (" + addedCount + " added hidden)";
+    } else if (addedCount) {
+      statusText += " · <strong>" + addedCount + "</strong> added";
     }
+    let moreHtml = "";
+    if (apHasMore) {
+      const remaining = Math.max(0, total - items.length);
+      const nextN = Math.min(AP_PAGE_SIZE, remaining || AP_PAGE_SIZE);
+      moreHtml =
+        '<button type="button" class="secondary-btn" id="panelApLoadMoreBtn"' + (apLoadingMore ? " disabled" : "") + ">" +
+        (apLoadingMore ? "Loading…" : "Load More (" + nextN + " more)") + "</button>" +
+        (remaining > AP_PAGE_SIZE
+          ? '<button type="button" class="ap-load-all-btn" id="panelApLoadAllBtn"' + (apLoadingMore ? " disabled" : "") + ">Load all remaining (" + remaining + ")</button>"
+          : "");
+    } else if (total > AP_PAGE_SIZE) {
+      moreHtml = '<span class="ap-load-done">All ' + total + " photos loaded</span>";
+    }
+    $("panelApFooter").innerHTML =
+      '<span class="panel-ap-status" id="panelApPageStatus">' + statusText + "</span>" +
+      '<div class="panel-ap-more" id="panelApLoadMoreBar">' + moreHtml + "</div>";
 
-    $("apGridWrap").querySelectorAll(".ap-tile").forEach((tile) => {
-      tile.onclick = () => {
-        const p = tile.dataset.path;
-        if (apSelectedPaths.has(p)) {
-          apSelectedPaths.delete(p);
-          tile.classList.remove("selected");
-        } else {
-          apSelectedPaths.add(p);
-          tile.classList.add("selected");
+    const moreBtn = $("panelApLoadMoreBtn");
+    if (moreBtn) moreBtn.onclick = () => loadMorePanelApPhotos(false);
+    const allBtn = $("panelApLoadAllBtn");
+    if (allBtn) allBtn.onclick = () => loadMorePanelApPhotos(true);
+
+    wrap.querySelectorAll(".ap-panel-card").forEach((card) => {
+      card.onclick = (e) => {
+        const addBtn = e.target.closest("[data-addpath]");
+        if (addBtn) {
+          e.stopPropagation();
+          addPanelApPhoto(addBtn.dataset.addpath, addBtn);
+          return;
         }
-        syncApSelectedBtn();
+        openAppleLightbox(Number(card.dataset.apidx));
       };
     });
   }
 
-  async function loadApAlbum(albumName, forceRefresh = false) {
-    if (!albumName) return;
-    apSelectedPaths = new Set();
-    apCurrentItems = [];
-    syncApSelectedBtn();
-    $("apGridWrap").innerHTML = `<div class="ap-status">Loading all photos from “${esc(albumName)}”… (first load may take a moment for large albums)</div>`;
+  function openAppleLightbox(idx) {
+    const items = apCurrentItems.map((it) => ({ url: it.url, path: it.path, name: it.name }));
+    if (!items.length) return;
+    openLightbox(items, Math.max(0, Math.min(idx, items.length - 1)), "apple");
+  }
+
+  async function addPanelApPhoto(path, btn) {
+    if (!path || panelApAdding.has(path)) return;
+    panelApAdding.add(path);
+    if (btn) { btn.disabled = true; btn.textContent = "Adding…"; }
     try {
-      const qs = `name=${encodeURIComponent(albumName)}&limit=0${forceRefresh ? "&refresh=1" : ""}`;
-      const data = await api(`/api/apple-photos/album?${qs}`);
-      const items = data.items || [];
-      if (!items.length) {
-        $("apGridWrap").innerHTML = `<div class="ap-status">No photos found in “${esc(albumName)}”.</div>`;
-        return;
-      }
-      apCurrentItems = items;
-      renderApGrid();
+      await addPhotosToActiveStory([path]);
+      recordAddedApPhotos([path]);
     } catch (err) {
-      $("apGridWrap").innerHTML = `<div class="ap-status">Error loading album: ${esc(err.message)}</div>`;
+      showToast("Could not add photo to story.");
+    } finally {
+      panelApAdding.delete(path);
+      if (apCurrentItems.length) renderPanelApGrid();
     }
   }
 
-  function syncApSelectedBtn() {
-    const n = apSelectedPaths.size;
-    $("apSelectedCount").textContent = `${n} selected`;
-    $("apAddSelectedBtn").disabled = n === 0;
+  function appendApItems(incoming) {
+    const seen = new Set(apCurrentItems.map((it) => it.path));
+    (incoming || []).forEach((it) => {
+      if (it && it.path && !seen.has(it.path)) {
+        seen.add(it.path);
+        apCurrentItems.push(it);
+      }
+    });
   }
 
-  function closeApplePhotosPicker() {
-    $("applePhotosOverlay").classList.add("hidden");
+  async function loadPanelApAlbum(albumName, forceRefresh = false) {
+    if (!albumName) {
+      apLoadSeq++;
+      apCurrentItems = [];
+      apLoadedAlbum = "";
+      apHasMore = false;
+      $("panelApScroll").innerHTML = '<div class="ap-status">Choose an Apple Photos album above.</div>';
+      $("panelApFooter").innerHTML = "";
+      return;
+    }
+    const seq = ++apLoadSeq;
+    apCurrentItems = [];
+    apLoadedAlbum = albumName;
+    apAlbumTotal = 0;
+    apHasMore = false;
+    apNextOffset = 0;
+    apLoadingMore = false;
+    $("panelApScroll").innerHTML = '<div class="ap-status">Loading photos from “' + esc(albumName) + "”…</div>";
+    $("panelApFooter").innerHTML = "";
+    try {
+      const qs = "name=" + encodeURIComponent(albumName) + "&offset=0&limit=" + AP_PAGE_SIZE + (forceRefresh ? "&refresh=1" : "");
+      const data = await api("/api/apple-photos/album?" + qs);
+      if (seq !== apLoadSeq) return;
+      const items = data.photos || data.items || [];
+      apAlbumTotal = Number.isFinite(data.total) ? data.total : items.length;
+      apNextOffset = Number.isFinite(data.next_offset) ? data.next_offset : items.length;
+      apHasMore = typeof data.has_more === "boolean" ? data.has_more : apNextOffset < apAlbumTotal;
+      if (!items.length && !apHasMore) {
+        $("panelApScroll").innerHTML = '<div class="ap-status">No photos found in “' + esc(albumName) + "”.</div>";
+        return;
+      }
+      apCurrentItems = [];
+      appendApItems(items);
+      $("panelApScroll").scrollTop = 0;
+      renderPanelApGrid();
+    } catch (err) {
+      if (seq !== apLoadSeq) return;
+      $("panelApScroll").innerHTML = '<div class="ap-status">Error loading album: ' + esc(err.message) + "</div>";
+    }
   }
 
-  $("readerApplePhotosBtn").addEventListener("click", openApplePhotosPicker);
-  $("apClose").addEventListener("click", closeApplePhotosPicker);
-  $("apCancel").addEventListener("click", closeApplePhotosPicker);
-  $("apAlbumSelect").addEventListener("change", () => loadApAlbum($("apAlbumSelect").value, false));
-  $("apRefreshBtn").addEventListener("click", () => loadApAlbum($("apAlbumSelect").value, true));
-  $("apAlbumFilter").addEventListener("input", (e) => {
-    renderApAlbumOptions(e.target.value);
-    if ($("apAlbumSelect").value) loadApAlbum($("apAlbumSelect").value, false);
+  async function loadMorePanelApPhotos(loadAll = false) {
+    if (apLoadingMore || !apHasMore || !apLoadedAlbum) return;
+    const seq = apLoadSeq;
+    const albumName = apLoadedAlbum;
+    apLoadingMore = true;
+    renderPanelApGrid();
+    try {
+      // Sequential page requests keep album order and reuse the server's per-page cache.
+      let guard = 0;
+      do {
+        const limit = loadAll ? 200 : AP_PAGE_SIZE;
+        const qs = "name=" + encodeURIComponent(albumName) + "&offset=" + apNextOffset + "&limit=" + limit;
+        const data = await api("/api/apple-photos/album?" + qs);
+        if (seq !== apLoadSeq) return;
+        const items = data.photos || data.items || [];
+        appendApItems(items);
+        if (Number.isFinite(data.total)) apAlbumTotal = data.total;
+        const prevOffset = apNextOffset;
+        apNextOffset = Number.isFinite(data.next_offset) ? data.next_offset : prevOffset + (items.length || limit);
+        apHasMore = typeof data.has_more === "boolean" ? data.has_more : apNextOffset < apAlbumTotal;
+        if (apNextOffset <= prevOffset) apHasMore = false; // safety against a non-advancing server
+        guard++;
+      } while (loadAll && apHasMore && guard < 100);
+    } catch (err) {
+      if (seq === apLoadSeq) showToast("Could not load more photos: " + err.message);
+    } finally {
+      if (seq === apLoadSeq) {
+        apLoadingMore = false;
+        renderPanelApGrid();
+      }
+    }
+  }
+
+  // --- Story Photos tab -------------------------------------------------------
+  function renderPanelStoryPhotos(s) {
+    const g = s.gallery || [];
+    const undoStack = removedPhotoUndoByStory[s.id] || [];
+    $("panelStoryCount").textContent = g.length + " " + (g.length === 1 ? "photo" : "photos") + " in this story";
+    const undoBtn = $("panelStoryUndoBtn");
+    undoBtn.classList.toggle("hidden", !undoStack.length);
+    undoBtn.textContent = "↩ Undo (" + undoStack.length + ")";
+    undoBtn.onclick = () => undoLastPhotoRemoval(s.id);
+
+    const scroll = $("panelStoryScroll");
+    const prevScroll = scroll.scrollTop;
+    scroll.innerHTML = g.length
+      ? '<div class="panel-photo-grid" id="panelStoryGrid">' + g.map((item, i) =>
+          '<div class="panel-photo-card story-panel-card" data-gidx="' + i + '" title="View Photo ' + (i + 1) + '">' +
+          '<img src="' + esc(item.url) + '" loading="lazy" alt="Story photo ' + (i + 1) + '" />' +
+          '<span class="panel-card-index">' + (i + 1) + "</span>" +
+          (item.path === s.cover_path ? '<span class="tile-cover-tag">Cover</span>' : "") +
+          '<button type="button" class="panel-remove-btn" data-remidx="' + i + '" title="Remove Photo">✕</button>' +
+          "</div>").join("") + "</div>"
+      : '<div class="ap-status">No photos in this story yet. Use “+ Add from Mac” or the Apple Photos tab to add some.</div>';
+    scroll.scrollTop = prevScroll;
+
+    scroll.querySelectorAll(".story-panel-card").forEach((card) => {
+      card.onclick = async (e) => {
+        const rm = e.target.closest("[data-remidx]");
+        if (rm) {
+          e.stopPropagation();
+          const item = g[Number(rm.dataset.remidx)];
+          if (item) await removePhotoFromActiveStory(item.path);
+          return;
+        }
+        openLightbox(g, Number(card.dataset.gidx), "story");
+      };
+    });
+  }
+
+  $("readerPhotosPanelBtn").addEventListener("click", togglePhotosPanel);
+  $("photosPanelClose").addEventListener("click", closePhotosPanel);
+  $("photosPanelTabs").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-panel-tab]");
+    if (b) setPhotosPanelTab(b.dataset.panelTab);
   });
-  $("apAddSelectedBtn").addEventListener("click", async () => {
-    const paths = [...apSelectedPaths];
-    if (!paths.length) return;
-    $("apAddSelectedBtn").disabled = true;
-    await addPhotosToActiveStory(paths);
-    recordAddedApPhotos(paths);
-    closeApplePhotosPicker();
+  $("panelApAlbumSelect").addEventListener("change", () => loadPanelApAlbum($("panelApAlbumSelect").value, false));
+  $("panelApReloadBtn").addEventListener("click", () => {
+    const name = $("panelApAlbumSelect").value || apLoadedAlbum;
+    if (name) loadPanelApAlbum(name, true);
   });
+  $("panelApHideAdded").addEventListener("change", (e) => {
+    apHideAdded = e.target.checked;
+    if (apCurrentItems.length) renderPanelApGrid();
+  });
+  $("panelAddFromMacBtn").addEventListener("click", () => $("readerAddPhotosInput").click());
 
   function loadReaderView(s) {
     if (activeFormat === "photos") {
@@ -839,7 +1175,7 @@
             </div>`).join("")}
         </div>`;
 
-      $("pvApplePhotosBtn").onclick = () => openApplePhotosPicker();
+      $("pvApplePhotosBtn").onclick = () => openPhotosPanel("apple");
       $("pvUploadBtn").onclick = () => $("readerAddPhotosInput").click();
       $("pvBrowseBtn").onclick = async () => {
         const picked = await pickMacFile("gallery", true);
@@ -882,30 +1218,6 @@
     }
   }
 
-  function renderPhotoStrip(s) {
-    const g = s.gallery || [];
-    const bar = $("photoStripBar");
-    if (!stripOpen || activeFormat === "photos") {
-      bar.classList.add("hidden");
-      return;
-    }
-    bar.classList.remove("hidden");
-    const undoStack = removedPhotoUndoByStory[s.id] || [];
-    const undoBtnHtml = undoStack.length
-      ? `<button class="strip-undo-btn" id="stripUndoPhotoBtn" title="Restore last removed photo">↩ Undo (${undoStack.length})</button>`
-      : "";
-    $("photoStripTrack").innerHTML =
-      g.map((item, i) => `<button class="strip-thumb" data-gidx="${i}" title="View Photo ${i + 1}"><img src="${esc(item.url)}" loading="lazy" /></button>`).join("") +
-      `<button class="strip-add-btn" id="stripAddPhotoBtn" title="Add Photos to Story">+</button>` +
-      undoBtnHtml;
-    $("photoStripTrack").querySelectorAll(".strip-thumb").forEach((btn) => {
-      btn.onclick = () => openLightbox(g, Number(btn.dataset.gidx));
-    });
-    $("stripAddPhotoBtn").onclick = () => $("readerAddPhotosInput").click();
-    const undoBtn = $("stripUndoPhotoBtn");
-    if (undoBtn) undoBtn.onclick = () => undoLastPhotoRemoval(s.id);
-  }
-
   $("readerAddPhotosInput").addEventListener("change", async (e) => {
     const paths = [];
     for (const f of e.target.files) {
@@ -929,16 +1241,14 @@
     }
   });
 
-  $("readerAddPhotoBtn").addEventListener("click", () => $("readerAddPhotosInput").click());
 
-  $("stripToggleBtn").addEventListener("click", () => {
-    stripOpen = !stripOpen;
-    const s = stories.find((x) => x.id === activeReaderId);
-    if (s) renderPhotoStrip(s);
-  });
-
-  function openLightbox(items, idx) {
+  function openLightbox(items, idx, source = "story") {
     if (!items.length) return;
+    lightboxSource = source;
+    // Apple Photos album images aren't story photos yet: hide story-only actions.
+    const storyOnly = source !== "apple";
+    $("lightboxSetCover").classList.toggle("hidden", !storyOnly);
+    $("lightboxRemovePhoto").classList.toggle("hidden", !storyOnly);
     lightboxItems = items;
     lightboxIndex = idx;
     $("lightboxOverlay").classList.remove("hidden");
@@ -978,10 +1288,13 @@
     showToast("Updated cover photo!");
   });
 
-  function closeReader() {
+  function closeReader(opts = {}) {
     activeReaderId = null;
+    if (!opts.fromHistory && readStoryFromUrl()) writeStoryUrl(null, null, "replace");
     $("readerOverlay").classList.add("hidden");
-    $("readerFrame").src = "about:blank";
+    // Use location.replace inside the iframe so clearing it does not add/replace
+    // entries in the browser's joint session history (which would break Forward).
+    try { $("readerFrame").contentWindow.location.replace("about:blank"); } catch (_) { $("readerFrame").src = "about:blank"; }
   }
 
   function stepReader(delta) {
@@ -1001,9 +1314,10 @@
     const s = stories.find((x) => x.id === activeReaderId);
     if (!s) return;
     activeFormat = btn.dataset.fmt;
+    if (readStoryFromUrl()) writeStoryUrl(s.id, activeFormat, "replace");
     syncReaderChrome(s);
     loadReaderView(s);
-    renderPhotoStrip(s);
+    renderPhotosPanel(s);
   });
 
   $("readerStatus").addEventListener("change", async (e) => {
@@ -1067,6 +1381,12 @@
     if (!$("editorOverlay").classList.contains("hidden")) {
       if (e.key === "Escape") closeEditor();
       return;
+    }
+    if (activeReaderId && isPhotosPanelOpen()) {
+      if (e.key === "Escape") {
+        closePhotosPanel();
+        return;
+      }
     }
     if (activeReaderId) {
       if (e.key === "Escape") closeReader();
@@ -1300,6 +1620,34 @@
   $("emptyAddBtn").addEventListener("click", () => openEditor(null));
   $("editorClose").addEventListener("click", closeEditor);
   $("editorCancel").addEventListener("click", closeEditor);
+
+
+  // Photos Panel photo sizer (1 = 4 cols, 2 = 3 cols, 3 = 2 cols default, 4 = 1 col)
+  const PANEL_SIZE_KEY = "sg_panel_photo_size";
+  const PANEL_SIZE_COLS = { 1: 4, 2: 3, 3: 2, 4: 1 };
+  function applyPanelPhotoSize(value) {
+    let v = parseInt(value, 10);
+    if (!PANEL_SIZE_COLS[v]) v = 3;
+    const panel = $("photosPanel");
+    panel.style.setProperty("--panel-grid-cols", String(PANEL_SIZE_COLS[v]));
+    panel.dataset.photoSize = String(v);
+    $("photosPanelSizeGroup").querySelectorAll(".size-pill-btn").forEach((b) => {
+      const on = b.dataset.size === String(v);
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+  (function initPanelPhotoSize() {
+    let saved = null;
+    try { saved = localStorage.getItem(PANEL_SIZE_KEY); } catch (_) {}
+    applyPanelPhotoSize(saved || 3);
+  })();
+  $("photosPanelSizeGroup").addEventListener("click", (e) => {
+    const btn = e.target.closest(".size-pill-btn");
+    if (!btn) return;
+    applyPanelPhotoSize(btn.dataset.size);
+    try { localStorage.setItem(PANEL_SIZE_KEY, String(btn.dataset.size)); } catch (_) {}
+  });
 
   initTheme();
   loadStories();

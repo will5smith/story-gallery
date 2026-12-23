@@ -1,4 +1,4 @@
-# Personal / local app data
+# Local library data (never commit)
 data/
 uploads/
 
@@ -6,7 +6,13 @@ uploads/
 __pycache__/
 *.pyc
 .venv/
+.venv-e2e/
 
-# OS / logs
-.DS_Store
-*.log
+# Playwright / E2E artifacts
+node_modules/
+playwright-report/
+test-results/
+.playwright-cache/
+.pytest_cache/
+.local-backups/
+*.bak
