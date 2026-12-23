@@ -2,7 +2,8 @@
   let stories = [];
   let filter = { type: "library", value: "all" };
   let searchQuery = "";
-  let sortBy = "newest";
+  let sortBy = "random";
+  let randomOrderMap = new Map();
   let aspectMode = "portrait";
   let activeReaderId = null;
   let activeFormat = "pdf";
@@ -14,12 +15,29 @@
 
   const $ = (id) => document.getElementById(id);
 
-  function showToast(msg) {
+  const removedPhotoUndoByStory = {};
+
+  function showToast(msg, action) {
     const t = $("toast");
-    t.textContent = msg;
+    t.innerHTML = "";
+    const span = document.createElement("span");
+    span.textContent = msg;
+    t.appendChild(span);
+    if (action && action.label && typeof action.onClick === "function") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "toast-action-btn";
+      btn.textContent = action.label;
+      btn.onclick = async () => {
+        t.classList.add("hidden");
+        clearTimeout(t._timer);
+        await action.onClick();
+      };
+      t.appendChild(btn);
+    }
     t.classList.remove("hidden");
     clearTimeout(t._timer);
-    t._timer = setTimeout(() => t.classList.add("hidden"), 3000);
+    t._timer = setTimeout(() => t.classList.add("hidden"), action ? 9000 : 3000);
   }
 
   // Theme
@@ -134,7 +152,50 @@
 
   $("sidebarToggle").addEventListener("click", () => $("sidebar").classList.toggle("open"));
   $("searchInput").addEventListener("input", (e) => { searchQuery = e.target.value.trim().toLowerCase(); renderGrid(); });
-  $("sortSelect").addEventListener("change", (e) => { sortBy = e.target.value; renderGrid(); });
+  $("sortSelect").addEventListener("change", (e) => {
+    sortBy = e.target.value;
+    if (sortBy === "random") reshuffleStories();
+    renderGrid();
+  });
+
+  if ($("shuffleBtn")) {
+    $("shuffleBtn").addEventListener("click", () => {
+      sortBy = "random";
+      $("sortSelect").value = "random";
+      reshuffleStories();
+      renderGrid();
+    });
+  }
+
+  if ($("readerRedistributeBtn")) {
+    $("readerRedistributeBtn").addEventListener("click", async () => {
+      const s = stories.find((x) => x.id === activeReaderId);
+      if (!s || !s.has_html) return;
+      const btn = $("readerRedistributeBtn");
+      btn.disabled = true;
+      btn.textContent = "Redistributing…";
+      try {
+        const res = await api(`/api/stories/${s.id}/html-images/redistribute`, { method: "POST" });
+        if (res && res.story) {
+          const stack = (removedPhotoUndoByStory[s.id] = removedPhotoUndoByStory[s.id] || []);
+          stack.push({ undo_id: res.undo_id || "", path: "" });
+          updateLocalStory(res.story);
+          if (activeFormat === "html" && res.story.html_url) {
+            $("readerFrame").src = res.story.html_url + "?t=" + Date.now();
+          }
+          showToast(`Redistributed ${res.count || 0} photos evenly across the story.`, {
+            label: "Undo",
+            onClick: () => undoLastPhotoRemoval(s.id),
+          });
+        }
+      } catch (err) {
+        showToast("Could not redistribute photos.");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "⇄ Redistribute";
+      }
+    });
+  }
 
   async function api(url, opts = {}) {
     const res = await fetch(url, opts);
@@ -219,6 +280,15 @@
     });
   }
 
+  function reshuffleStories() {
+    const ids = stories.map((s) => s.id);
+    for (let i = ids.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [ids[i], ids[j]] = [ids[j], ids[i]];
+    }
+    randomOrderMap = new Map(ids.map((id, idx) => [id, idx]));
+  }
+
   function getFilteredStories() {
     let list = stories.filter((s) => {
       if (filter.type === "backlog") {
@@ -240,10 +310,19 @@
       return true;
     });
 
+    if (sortBy === "random" && randomOrderMap.size === 0 && stories.length) {
+      reshuffleStories();
+    }
     list.sort((a, b) => {
+      if (sortBy === "random") {
+        const ra = randomOrderMap.has(a.id) ? randomOrderMap.get(a.id) : 999999;
+        const rb = randomOrderMap.has(b.id) ? randomOrderMap.get(b.id) : 999999;
+        return ra - rb;
+      }
       if (sortBy === "recent") return (b.last_opened || 0) - (a.last_opened || 0) || b.created_at - a.created_at;
       if (sortBy === "title") return a.title.localeCompare(b.title);
-      if (sortBy === "actress") return (a.actress || "zzz").localeCompare(b.actress || "zzz") || a.title.localeCompare(b.title);
+      if (sortBy === "actress-asc" || sortBy === "actress") return (a.actress || "zzz").localeCompare(b.actress || "zzz") || a.title.localeCompare(b.title);
+      if (sortBy === "actress-desc") return (b.actress || "").localeCompare(a.actress || "") || a.title.localeCompare(b.title);
       return (b.created_at || 0) - (a.created_at || 0);
     });
     return list;
@@ -291,7 +370,7 @@
         const media = s.cover_url
           ? `<img src="${esc(s.cover_url)}" loading="lazy" alt="${esc(s.title)}" />`
           : `<div class="photo-fallback"><span>📖</span></div>`;
-        const subMeta = [s.actress, gCount > 0 ? `${gCount} photos` : ""].filter(Boolean).join(" · ");
+        const subMeta = s.actress || "";
         return `
           <article class="photo-card" data-id="${esc(s.id)}">
             <div class="photo-media">
@@ -303,13 +382,13 @@
                 </div>
                 <div class="card-hover-bottom">
                   <div class="hover-meta-col">
-                    <div class="hover-title">${esc(displayStoryTitle(s))}</div>
                     <div class="hover-sub">${esc(subMeta)}</div>
                   </div>
                   <span class="hover-pill">${esc(lang)}</span>
                 </div>
               </div>
             </div>
+            <div class="card-hover-story-name">${esc(displayStoryTitle(s))}</div>
           </article>`;
       })
       .join("");
@@ -358,7 +437,7 @@
     const s = stories.find((x) => x.id === id);
     if (!s) return;
     activeReaderId = id;
-    activeFormat = s.has_pdf ? "pdf" : (s.has_html ? "html" : "photos");
+    activeFormat = s.has_html ? "html" : (s.has_pdf ? "pdf" : "photos");
     stripOpen = false;
     $("readerOverlay").classList.remove("hidden");
     syncReaderChrome(s);
@@ -412,13 +491,64 @@
         body: JSON.stringify(payload),
       });
     }
+    const stack = (removedPhotoUndoByStory[s.id] = removedPhotoUndoByStory[s.id] || []);
+    stack.push({
+      undo_id: res.undo_id || "",
+      path: photoPath,
+      prev_gallery_paths: s.has_html ? null : [...(s.gallery_paths || [])],
+      prev_cover_path: s.has_html ? null : (s.cover_path || ""),
+    });
     updateLocalStory(res.story);
     if (activeFormat === "photos") loadReaderView(res.story);
     else if (activeFormat === "html" && res.story.html_url) {
       $("readerFrame").src = res.story.html_url + "?t=" + Date.now();
     }
-    showToast(res.removed_from_html ? "Photo removed from story & gallery." : "Photo removed from gallery.");
+    showToast(res.removed_from_html ? "Photo removed from story & gallery." : "Photo removed from gallery.", {
+      label: "Undo",
+      onClick: () => undoLastPhotoRemoval(s.id),
+    });
     return res.story;
+  }
+
+  async function undoLastPhotoRemoval(storyId) {
+    const sid = storyId || activeReaderId;
+    const stack = removedPhotoUndoByStory[sid] || [];
+    if (!stack.length) return;
+    const entry = stack.pop();
+    const s = stories.find((x) => x.id === sid);
+    if (!s) return;
+    let res;
+    if (s.has_html) {
+      res = await api(`/api/stories/${sid}/html-images/undo`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ undo_id: entry.undo_id, path: entry.path }),
+      });
+    } else if (entry.prev_gallery_paths) {
+      res = await api(`/api/stories/${sid}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          gallery_paths: entry.prev_gallery_paths,
+          cover_path: entry.prev_cover_path || "",
+        }),
+      });
+    }
+    if (res && res.story) {
+      updateLocalStory(res.story);
+      if (!$("lightboxOverlay").classList.contains("hidden")) {
+        lightboxItems = res.story.gallery || [];
+        if (lightboxItems.length) {
+          lightboxIndex = Math.min(lightboxIndex, lightboxItems.length - 1);
+          syncLightbox();
+        }
+      }
+      if (activeFormat === "photos") loadReaderView(res.story);
+      else if (activeFormat === "html" && res.story.html_url) {
+        $("readerFrame").src = res.story.html_url + "?t=" + Date.now();
+      }
+      showToast("Photo restored!");
+    }
   }
 
   async function addPhotosToActiveStory(newPaths) {
@@ -452,8 +582,19 @@
 
   window.addEventListener("message", (e) => {
     if (e.data && e.data.type === "story-updated" && e.data.story) {
-      updateLocalStory(e.data.story);
-      if (e.data.message) showToast(e.data.message);
+      if (e.data.undo_id || e.data.removed_path) {
+        const sid = e.data.story.id;
+        const stack = (removedPhotoUndoByStory[sid] = removedPhotoUndoByStory[sid] || []);
+        stack.push({ undo_id: e.data.undo_id || "", path: e.data.removed_path || "" });
+        updateLocalStory(e.data.story);
+        showToast(e.data.message || "Photo removed from story.", {
+          label: "Undo",
+          onClick: () => undoLastPhotoRemoval(sid),
+        });
+      } else {
+        updateLocalStory(e.data.story);
+        if (e.data.message) showToast(e.data.message);
+      }
     } else if (e.data && e.data.type === "story-toast" && e.data.message) {
       showToast(e.data.message);
     }
@@ -462,6 +603,63 @@
   // Apple Photos Picker
   let apAlbums = [];
   let apSelectedPaths = new Set();
+  let apHideAdded = false;
+  let apCurrentItems = [];
+
+  const AP_SESSION_KEY = "sg_ap_added_by_story_v1";
+  function loadApSessionMap() {
+    try { return JSON.parse(sessionStorage.getItem(AP_SESSION_KEY) || "{}"); } catch (_) { return {}; }
+  }
+  function saveApSessionMap(map) {
+    try { sessionStorage.setItem(AP_SESSION_KEY, JSON.stringify(map)); } catch (_) {}
+  }
+  function _baseKey(p) {
+    const fn = String(p || "").split("/").pop().split("?")[0].toLowerCase();
+    return fn.replace(/\.[^.]+$/, "");
+  }
+  function getAddedKeysForActiveStory() {
+    const keys = new Set();
+    const sid = activeReaderId || "_global";
+    const sMap = loadApSessionMap();
+    (sMap[sid] || []).forEach((k) => keys.add(k));
+    // Also cross-check all photos already in the story's gallery/HTML
+    const activeStory = stories.find((x) => x.id === activeReaderId);
+    if (activeStory && Array.isArray(activeStory.gallery)) {
+      activeStory.gallery.forEach((g) => {
+        const gp = g.path || g.url || "";
+        if (gp) {
+          keys.add(gp);
+          const fn = gp.split("/").pop().split("?")[0].toLowerCase();
+          if (fn) keys.add(fn);
+          const bk = _baseKey(gp);
+          if (bk) keys.add(bk);
+        }
+      });
+    }
+    return keys;
+  }
+  function recordAddedApPhotos(paths) {
+    const sid = activeReaderId || "_global";
+    const sMap = loadApSessionMap();
+    const set = new Set(sMap[sid] || []);
+    paths.forEach((p) => {
+      set.add(p);
+      const fn = String(p).split("/").pop().toLowerCase();
+      if (fn) set.add(fn);
+      const bk = _baseKey(p);
+      if (bk) set.add(bk);
+    });
+    sMap[sid] = [...set];
+    saveApSessionMap(sMap);
+  }
+  function isApItemAlreadyAdded(item, addedKeys) {
+    if (addedKeys.has(item.path)) return true;
+    const fn = (item.name || "").toLowerCase();
+    if (fn && addedKeys.has(fn)) return true;
+    const bk = _baseKey(item.name || item.path);
+    if (bk && addedKeys.has(bk)) return true;
+    return false;
+  }
 
   async function openApplePhotosPicker() {
     apSelectedPaths = new Set();
@@ -495,7 +693,7 @@
     if (!best && apAlbums.length) best = apAlbums[0];
     if (best) {
       $("apAlbumSelect").value = best;
-      loadApAlbum(best);
+      loadApAlbum(best, false);
     } else {
       $("apGridWrap").innerHTML = '<div class="ap-status">No Apple Photos albums found.</div>';
     }
@@ -509,36 +707,77 @@
     if (prev && filtered.includes(prev)) $("apAlbumSelect").value = prev;
   }
 
-  async function loadApAlbum(albumName) {
+  function renderApGrid() {
+    const items = apCurrentItems || [];
+    if (!items.length) return;
+    const addedKeys = getAddedKeysForActiveStory();
+    let addedCount = 0;
+    const decorated = items.map((it) => {
+      const added = isApItemAlreadyAdded(it, addedKeys);
+      if (added) addedCount++;
+      return { ...it, added };
+    });
+    const visible = apHideAdded ? decorated.filter((it) => !it.added) : decorated;
+
+    const metaBar = `
+      <div class="ap-meta-bar">
+        <span>${items.length} photos in album${addedCount ? ` · <strong>${addedCount}</strong> already added` : ""}</span>
+        ${addedCount ? `<label class="ap-hide-toggle"><input type="checkbox" id="apHideAddedChk" ${apHideAdded ? "checked" : ""}/> Hide already added</label>` : ""}
+      </div>`;
+
+    const gridHtml = visible.length
+      ? `<div class="ap-grid">${visible.map((it) => {
+          const isSel = apSelectedPaths.has(it.path);
+          return `
+        <div class="ap-tile${it.added ? " already-added" : ""}${isSel ? " selected" : ""}" data-path="${esc(it.path)}">
+          <img src="${esc(it.url)}" loading="lazy" />
+          ${it.added ? '<div class="ap-added-badge">Added ✓</div>' : ""}
+          <div class="ap-check">✓</div>
+        </div>`;
+        }).join("")}</div>`
+      : `<div class="ap-status">All ${items.length} photos in this album have already been added to this story.</div>`;
+
+    $("apGridWrap").innerHTML = metaBar + gridHtml;
+
+    const chk = $("apHideAddedChk");
+    if (chk) {
+      chk.onchange = () => {
+        apHideAdded = chk.checked;
+        renderApGrid();
+      };
+    }
+
+    $("apGridWrap").querySelectorAll(".ap-tile").forEach((tile) => {
+      tile.onclick = () => {
+        const p = tile.dataset.path;
+        if (apSelectedPaths.has(p)) {
+          apSelectedPaths.delete(p);
+          tile.classList.remove("selected");
+        } else {
+          apSelectedPaths.add(p);
+          tile.classList.add("selected");
+        }
+        syncApSelectedBtn();
+      };
+    });
+  }
+
+  async function loadApAlbum(albumName, forceRefresh = false) {
     if (!albumName) return;
     apSelectedPaths = new Set();
+    apCurrentItems = [];
     syncApSelectedBtn();
-    $("apGridWrap").innerHTML = `<div class="ap-status">Loading photos from “${esc(albumName)}”…</div>`;
+    $("apGridWrap").innerHTML = `<div class="ap-status">Loading all photos from “${esc(albumName)}”… (first load may take a moment for large albums)</div>`;
     try {
-      const data = await api(`/api/apple-photos/album?name=${encodeURIComponent(albumName)}&limit=48`);
+      const qs = `name=${encodeURIComponent(albumName)}&limit=0${forceRefresh ? "&refresh=1" : ""}`;
+      const data = await api(`/api/apple-photos/album?${qs}`);
       const items = data.items || [];
       if (!items.length) {
         $("apGridWrap").innerHTML = `<div class="ap-status">No photos found in “${esc(albumName)}”.</div>`;
         return;
       }
-      $("apGridWrap").innerHTML = `<div class="ap-grid">${items.map((it) => `
-        <div class="ap-tile" data-path="${esc(it.path)}">
-          <img src="${esc(it.url)}" loading="lazy" />
-          <div class="ap-check">✓</div>
-        </div>`).join("")}</div>`;
-      $("apGridWrap").querySelectorAll(".ap-tile").forEach((tile) => {
-        tile.onclick = () => {
-          const p = tile.dataset.path;
-          if (apSelectedPaths.has(p)) {
-            apSelectedPaths.delete(p);
-            tile.classList.remove("selected");
-          } else {
-            apSelectedPaths.add(p);
-            tile.classList.add("selected");
-          }
-          syncApSelectedBtn();
-        };
-      });
+      apCurrentItems = items;
+      renderApGrid();
     } catch (err) {
       $("apGridWrap").innerHTML = `<div class="ap-status">Error loading album: ${esc(err.message)}</div>`;
     }
@@ -557,17 +796,18 @@
   $("readerApplePhotosBtn").addEventListener("click", openApplePhotosPicker);
   $("apClose").addEventListener("click", closeApplePhotosPicker);
   $("apCancel").addEventListener("click", closeApplePhotosPicker);
-  $("apAlbumSelect").addEventListener("change", () => loadApAlbum($("apAlbumSelect").value));
-  $("apRefreshBtn").addEventListener("click", () => loadApAlbum($("apAlbumSelect").value));
+  $("apAlbumSelect").addEventListener("change", () => loadApAlbum($("apAlbumSelect").value, false));
+  $("apRefreshBtn").addEventListener("click", () => loadApAlbum($("apAlbumSelect").value, true));
   $("apAlbumFilter").addEventListener("input", (e) => {
     renderApAlbumOptions(e.target.value);
-    if ($("apAlbumSelect").value) loadApAlbum($("apAlbumSelect").value);
+    if ($("apAlbumSelect").value) loadApAlbum($("apAlbumSelect").value, false);
   });
   $("apAddSelectedBtn").addEventListener("click", async () => {
     const paths = [...apSelectedPaths];
     if (!paths.length) return;
     $("apAddSelectedBtn").disabled = true;
     await addPhotosToActiveStory(paths);
+    recordAddedApPhotos(paths);
     closeApplePhotosPicker();
   });
 
@@ -650,13 +890,20 @@
       return;
     }
     bar.classList.remove("hidden");
+    const undoStack = removedPhotoUndoByStory[s.id] || [];
+    const undoBtnHtml = undoStack.length
+      ? `<button class="strip-undo-btn" id="stripUndoPhotoBtn" title="Restore last removed photo">↩ Undo (${undoStack.length})</button>`
+      : "";
     $("photoStripTrack").innerHTML =
       g.map((item, i) => `<button class="strip-thumb" data-gidx="${i}" title="View Photo ${i + 1}"><img src="${esc(item.url)}" loading="lazy" /></button>`).join("") +
-      `<button class="strip-add-btn" id="stripAddPhotoBtn" title="Add Photos to Story">+</button>`;
+      `<button class="strip-add-btn" id="stripAddPhotoBtn" title="Add Photos to Story">+</button>` +
+      undoBtnHtml;
     $("photoStripTrack").querySelectorAll(".strip-thumb").forEach((btn) => {
       btn.onclick = () => openLightbox(g, Number(btn.dataset.gidx));
     });
     $("stripAddPhotoBtn").onclick = () => $("readerAddPhotosInput").click();
+    const undoBtn = $("stripUndoPhotoBtn");
+    if (undoBtn) undoBtn.onclick = () => undoLastPhotoRemoval(s.id);
   }
 
   $("readerAddPhotosInput").addEventListener("change", async (e) => {

@@ -91,11 +91,14 @@
             <input type="search" id="searchInput" placeholder="Search stories, people, tags…" />
           </div>
           <select id="sortSelect" class="mac-select" title="Sort">
+            <option value="random" selected>Randomize</option>
+            <option value="actress-asc">Actress A–Z</option>
+            <option value="actress-desc">Actress Z–A</option>
             <option value="newest">Newest Added</option>
             <option value="recent">Recently Read</option>
             <option value="title">Title A–Z</option>
-            <option value="actress">Person A–Z</option>
           </select>
+          <button class="pill-btn" id="shuffleBtn" title="Randomize homepage order">🔀 Shuffle</button>
           <button class="pill-btn" id="syncBtn" title="Scan ~/StoryLibrary for newly added PDFs & HTMLs">↻ Sync</button>
           <button class="pill-btn" id="privacyBtn" title="Privacy Blur / Lock (Press L)">🔒 Lock</button>
           <button class="icon-btn" id="pinSetupBtn" title="Set / Change Passcode">🔑</button>
@@ -142,6 +145,7 @@
       <div class="reader-bar-right">
         <button class="reader-btn" id="readerAddPhotoBtn" title="Upload photos from your computer">+ Add Photo</button>
           <button class="reader-btn" id="readerApplePhotosBtn" title="Add photos from Apple Photos">📷 Apple Photos</button>
+          <button class="reader-btn" id="readerRedistributeBtn" title="Evenly redistribute all photos across the story">⇄ Redistribute</button>
           <button class="reader-btn" id="stripToggleBtn" title="Toggle Bottom Photo Strip">▤ Strip</button>
         <button class="reader-btn" id="readerFav" title="Favorite">♡</button>
         <button class="reader-btn" id="readerPrev" title="Previous Story (←)">←</button>

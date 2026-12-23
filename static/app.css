@@ -353,6 +353,10 @@ html, body {
 }
 
 /* Hover-only overlay details (zero clutter at rest!) */
+.photo-card:hover {
+  z-index: 25;
+}
+
 .card-hover-layer {
   position: absolute;
   inset: 0;
@@ -978,4 +982,107 @@ body.privacy-locked .card-label {
   padding: 40px 16px;
   color: var(--text-secondary);
   font-size: 14px;
+}
+
+.ap-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.ap-hide-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+  font-weight: 500;
+  color: var(--text);
+}
+.ap-tile.already-added {
+  border-color: rgba(34, 197, 94, 0.7);
+}
+.ap-tile.already-added img {
+  opacity: 0.72;
+}
+.ap-tile.already-added.selected {
+  border-color: var(--accent);
+}
+.ap-tile.already-added.selected img {
+  opacity: 1;
+}
+.ap-added-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  background: rgba(22, 163, 74, 0.92);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 7px;
+  border-radius: 999px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+}
+
+/* Only the story name appears below the photo card on hover */
+.card-hover-story-name {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 2px;
+  right: 2px;
+  z-index: 30;
+  opacity: 0;
+  transform: translateY(-2px);
+  pointer-events: none;
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.28;
+  text-align: center;
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+.photo-card:hover .card-hover-story-name {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Toast Undo button & Photo Strip Undo button */
+.toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.toast-action-btn {
+  border: none;
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: opacity 0.14s ease;
+}
+.toast-action-btn:hover { opacity: 0.88; }
+
+.strip-undo-btn {
+  height: 54px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--accent);
+  background: transparent;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: background 0.14s ease;
+}
+.strip-undo-btn:hover {
+  background: rgba(0, 113, 227, 0.1);
 }
