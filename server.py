@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -22,10 +23,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
-DATA_DIR = os.path.join(BASE_DIR, "data")
-UPLOAD_COVERS = os.path.join(BASE_DIR, "uploads", "covers")
-UPLOAD_STORIES = os.path.join(BASE_DIR, "uploads", "stories")
-UPLOAD_GALLERY = os.path.join(BASE_DIR, "uploads", "gallery")
+# Optional environment overrides (used by the isolated E2E test server).
+# When unset, paths are exactly the defaults next to server.py.
+def _env_dir(name, default):
+    val = (os.environ.get(name) or "").strip()
+    return os.path.abspath(os.path.expanduser(val)) if val else default
+
+
+DATA_DIR = _env_dir("STORY_GALLERY_DATA_DIR", os.path.join(BASE_DIR, "data"))
+UPLOADS_DIR = _env_dir("STORY_GALLERY_UPLOADS_DIR", os.path.join(BASE_DIR, "uploads"))
+UPLOAD_COVERS = os.path.join(UPLOADS_DIR, "covers")
+UPLOAD_STORIES = os.path.join(UPLOADS_DIR, "stories")
+UPLOAD_GALLERY = os.path.join(UPLOADS_DIR, "gallery")
 DB_PATH = os.path.join(DATA_DIR, "stories.json")
 PORT = int(os.environ.get("STORY_GALLERY_PORT", "8765"))
 PHOTO_UNDO_STACK = {}  # undo_id -> {story_id, html_path, html_raw, gallery_paths, cover_path, target}
@@ -161,7 +170,7 @@ def serialize_story(s):
 
 
 
-STORY_LIBRARY_DIR = os.path.expanduser("~/StoryLibrary")
+STORY_LIBRARY_DIR = _env_dir("STORY_GALLERY_LIBRARY_DIR", os.path.expanduser("~/StoryLibrary"))
 
 
 def normalize_img_key(src, html_dir=""):
@@ -1293,77 +1302,280 @@ def list_apple_photos_albums():
     return sorted(set(names), key=lambda x: x.lower())
 
 
-def get_apple_photos_album_items(album_name, limit=0, force_refresh=False):
-    if not album_name:
+AP_PAGE_SIZE = 24
+AP_MAX_PAGE_SIZE = 200
+AP_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+_AP_LOCKS = {}
+_AP_LOCKS_GUARD = threading.Lock()
+
+
+def _ap_album_lock(safe_slug):
+    with _AP_LOCKS_GUARD:
+        lock = _AP_LOCKS.get(safe_slug)
+        if lock is None:
+            lock = threading.Lock()
+            _AP_LOCKS[safe_slug] = lock
+        return lock
+
+
+def _ap_list_images(folder):
+    if not os.path.isdir(folder):
         return []
-    safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", album_name).strip("_") or "album"
-    out_dir = os.path.join(AP_CACHE_DIR, safe_slug)
-    os.makedirs(out_dir, exist_ok=True)
-    marker = os.path.join(out_dir, ".complete_all")
+    names = [f for f in os.listdir(folder) if f.lower().endswith(AP_IMAGE_EXTS)]
 
-    existing = sorted(
-        [
-            os.path.join(out_dir, f)
-            for f in os.listdir(out_dir)
-            if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
-        ]
-    )
+    def sort_key(fn):
+        m = re.match(r"^(\d{4})_", fn)
+        return (0, int(m.group(1)), fn) if m else (1, 0, fn)
 
-    need_export = force_refresh or (not existing) or (limit <= 0 and not os.path.isfile(marker))
-    if need_export:
-        # Clear stale partial cache before exporting full album
-        for fn in list(os.listdir(out_dir)):
-            fp = os.path.join(out_dir, fn)
-            if os.path.isfile(fp):
+    names.sort(key=sort_key)
+    return [os.path.join(folder, f) for f in names]
+
+
+def _ap_convert_heic(folder):
+    """Convert HEIC exports to JPG (keeping any NNNN_ album-order prefix)."""
+    for fn in list(os.listdir(folder)):
+        if fn.lower().endswith(".heic"):
+            src_p = os.path.join(folder, fn)
+            dst_p = os.path.join(folder, os.path.splitext(fn)[0] + ".jpg")
+            try:
+                subprocess.run(["sips", "-s", "format", "jpeg", src_p, "--out", dst_p], capture_output=True, timeout=30)
+            except Exception:
+                pass
+            if os.path.isfile(dst_p):
                 try:
-                    os.remove(fp)
+                    os.remove(src_p)
                 except OSError:
                     pass
-        esc_album = album_name.replace('\\', '\\\\').replace('"', '\\"')
-        esc_dir = out_dir.replace('\\', '\\\\').replace('"', '\\"')
-        if limit and limit > 0:
-            pick_block = f"""
-            if totalCount > {int(limit)} then
-                set exportItems to items 1 thru {int(limit)} of allItems
-            else
-                set exportItems to allItems
-            end if"""
+
+
+AP_VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".avi", ".3gp")
+
+
+def _ap_read_meta(album_dir):
+    try:
+        data = json.loads(pathlib.Path(os.path.join(album_dir, ".meta.json")).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _ap_read_meta_total(album_dir):
+    total = _ap_read_meta(album_dir).get("total")
+    try:
+        return int(total) if total is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _ap_write_meta(album_dir, **fields):
+    data = _ap_read_meta(album_dir)
+    data.update(fields)
+    data["updated"] = time.time()
+    try:
+        tmp = os.path.join(album_dir, ".meta.json.tmp")
+        pathlib.Path(tmp).write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, os.path.join(album_dir, ".meta.json"))
+    except Exception:
+        pass
+
+
+def _ap_write_meta_total(album_dir, total):
+    _ap_write_meta(album_dir, total=int(total))
+
+
+def _ap_photo_total(album_name, album_dir, media_total=None):
+    """Number of non-video items in the album (cached in .meta.json).
+
+    Used for the "Showing X of Y photos" status and has_more, so videos in an
+    album don't make the count look short. Falls back to the media count.
+    """
+    cached = _ap_read_meta(album_dir).get("photo_total")
+    if cached is not None:
+        try:
+            return int(cached)
+        except (TypeError, ValueError):
+            pass
+    esc_album = album_name.replace("\\", "\\\\").replace('"', '\\"')
+    script = f'tell application "Photos" to get filename of media items of album "{esc_album}"'
+    try:
+        res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=60)
+    except Exception:
+        return media_total
+    if res.returncode != 0:
+        return media_total
+    raw = res.stdout.strip()
+    names = [n.strip() for n in raw.split(",") if n.strip()] if raw else []
+    if not names:
+        return media_total if media_total is not None else 0
+    count = sum(1 for n in names if not n.lower().endswith(AP_VIDEO_EXTS))
+    _ap_write_meta(album_dir, photo_total=count)
+    return count
+
+
+def _ap_clear_album_cache(album_dir):
+    if os.path.isdir(album_dir):
+        shutil.rmtree(album_dir, ignore_errors=True)
+    os.makedirs(album_dir, exist_ok=True)
+
+
+def _ap_legacy_full_cache(album_dir):
+    """Older versions exported the whole album flat into the album dir."""
+    marker = os.path.join(album_dir, ".complete_all")
+    if not os.path.isfile(marker):
+        return None
+    files = _ap_list_images(album_dir)
+    return files or None
+
+
+def _ap_export_slice(album_name, page_dir, offset, limit):
+    """Export album items (offset+1) thru min(total, offset+limit) via AppleScript.
+
+    limit <= 0 means "through the end of the album". Each exported file is
+    prefixed with its 1-based album position (NNNN_) so the page keeps album
+    order. Returns (ok, total_or_None).
+    """
+    esc_album = album_name.replace("\\", "\\\\").replace('"', '\\"')
+    esc_dir = page_dir.replace("\\", "\\\\").replace('"', '\\"')
+    start_idx = offset + 1
+    if limit and limit > 0:
+        end_expr = f"offsetBase + {int(limit)}"
+    else:
+        end_expr = "totalCount"
+    script = f"""
+    tell application "Photos"
+        set targetAlbum to first album whose name is "{esc_album}"
+        set allItems to media items of targetAlbum
+        set totalCount to count of allItems
+        set offsetBase to {int(offset)}
+        set startIdx to {int(start_idx)}
+        set endIdx to {end_expr}
+        if endIdx > totalCount then set endIdx to totalCount
+    end tell
+    set outDir to POSIX file "{esc_dir}"
+    if startIdx <= endIdx and startIdx <= totalCount then
+        repeat with i from startIdx to endIdx
+            tell application "Photos"
+                set itm to item i of allItems
+                set fn to filename of itm
+            end tell
+            set idxText to text -4 thru -1 of ("0000" & i)
+            set isVideo to false
+            ignoring case
+                repeat with vext in {{".mp4", ".mov", ".m4v", ".avi", ".3gp"}}
+                    if fn ends with (vext as text) then set isVideo to true
+                end repeat
+            end ignoring
+            if not isVideo then
+            try
+                tell application "Photos" to export {{itm}} to outDir with using originals
+                do shell script "cd " & quoted form of "{esc_dir}" & " && if [ -f " & quoted form of fn & " ]; then mv -f " & quoted form of fn & " " & quoted form of (idxText & "_" & fn) & "; fi"
+            end try
+            end if
+        end repeat
+    end if
+    return totalCount
+    """
+    try:
+        res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=300)
+    except Exception:
+        return False, None
+    if res.returncode != 0:
+        return False, None
+    try:
+        return True, int(res.stdout.strip())
+    except ValueError:
+        return True, None
+
+
+def get_apple_photos_album_page(album_name, offset=0, limit=AP_PAGE_SIZE, force_refresh=False):
+    """Return one page of an album: dict with photos, offset, limit, total, has_more, next_offset."""
+    offset = max(0, int(offset or 0))
+    limit = int(limit or 0)
+    if limit < 0:
+        limit = AP_PAGE_SIZE
+    if limit > AP_MAX_PAGE_SIZE:
+        limit = AP_MAX_PAGE_SIZE
+
+    def payload(photos, total, media_total=None):
+        """total = photo count shown to the user; media_total = album item count,
+        which drives next_offset/has_more because offsets are album positions."""
+        if total is None:
+            total = offset + len(photos)
         else:
-            pick_block = """
-            set exportItems to allItems"""
-        script = f"""
-        tell application "Photos"
-            set targetAlbum to first album whose name is "{esc_album}"
-            set allItems to media items of targetAlbum
-            set totalCount to count of allItems{pick_block}
-            export exportItems to POSIX file "{esc_dir}" with using originals
-        end tell
-        """
-        subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=180)
-        # Convert any HEIC files in cache to JPG so browsers render them cleanly
-        for fn in list(os.listdir(out_dir)):
-            if fn.lower().endswith(".heic"):
-                src_p = os.path.join(out_dir, fn)
-                dst_p = os.path.join(out_dir, os.path.splitext(fn)[0] + ".jpg")
-                subprocess.run(["sips", "-s", "format", "jpeg", src_p, "--out", dst_p], capture_output=True, timeout=30)
-                if os.path.isfile(dst_p):
-                    try:
-                        os.remove(src_p)
-                    except OSError:
-                        pass
-        existing = sorted(
-            [
-                os.path.join(out_dir, f)
-                for f in os.listdir(out_dir)
-                if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
-            ]
-        )
-        if limit <= 0 and existing:
+            total = max(int(total), 0)
+        span_total = media_total if media_total is not None else _ap_read_meta_total(album_dir) if album_name else None
+        if span_total is None:
+            span_total = total
+        span_total = max(int(span_total), 0)
+        if limit > 0:
+            next_offset = min(span_total, offset + limit)
+        else:
+            next_offset = span_total
+        has_more = next_offset < span_total
+        return {
+            "album": album_name,
+            "photos": photos,
+            "items": photos,  # backward compatible key
+            "offset": offset,
+            "limit": limit,
+            "total": total,
+            "next_offset": next_offset,
+            "has_more": has_more,
+        }
+
+    if not album_name:
+        return payload([], 0)
+
+    safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", album_name).strip("_") or "album"
+    album_dir = os.path.join(AP_CACHE_DIR, safe_slug)
+    page_dir = os.path.join(album_dir, f"page_{offset}_{limit if limit > 0 else 'all'}")
+    done_marker = os.path.join(page_dir, ".done")
+
+    def to_items(paths):
+        return [{"path": p, "url": file_to_url(p), "name": os.path.basename(p)} for p in paths]
+
+    with _ap_album_lock(safe_slug):
+        if force_refresh:
+            _ap_clear_album_cache(album_dir)
+        os.makedirs(album_dir, exist_ok=True)
+
+        # 1) Page already exported -> serve straight from disk (no AppleScript).
+        if os.path.isfile(done_marker):
+            total = _ap_read_meta(album_dir).get("photo_total")
+            if total is None:
+                total = _ap_read_meta_total(album_dir)
+            return payload(to_items(_ap_list_images(page_dir)), total)
+
+        # 2) Legacy full-album cache from older versions -> slice it, no AppleScript.
+        legacy = None if force_refresh else _ap_legacy_full_cache(album_dir)
+        if legacy is not None:
+            total = len(legacy)
+            sliced = legacy[offset:] if limit <= 0 else legacy[offset: offset + limit]
+            return payload(to_items(sliced), total)
+
+        # 3) Export just this slice.
+        if os.path.isdir(page_dir):
+            shutil.rmtree(page_dir, ignore_errors=True)
+        os.makedirs(page_dir, exist_ok=True)
+        ok, total = _ap_export_slice(album_name, page_dir, offset, limit)
+        _ap_convert_heic(page_dir)
+        files = _ap_list_images(page_dir)
+        if ok:
+            if total is not None:
+                _ap_write_meta_total(album_dir, total)
+            total = _ap_photo_total(album_name, album_dir, total)
             try:
-                pathlib.Path(marker).write_text(str(len(existing)), encoding="utf-8")
+                pathlib.Path(done_marker).write_text(str(len(files)), encoding="utf-8")
             except OSError:
                 pass
-    return [{"path": p, "url": file_to_url(p), "name": os.path.basename(p)} for p in existing]
+        elif total is None:
+            total = _ap_read_meta_total(album_dir)
+        return payload(to_items(files), total)
+
+
+def get_apple_photos_album_items(album_name, limit=0, force_refresh=False):
+    """Backward compatible helper: whole album (limit<=0) or first `limit` items."""
+    return get_apple_photos_album_page(album_name, offset=0, limit=limit, force_refresh=force_refresh)["items"]
 
 
 def _char_to_html_pat(ch):
@@ -1537,10 +1749,20 @@ class GalleryHandler(BaseHTTPRequestHandler):
         if path == "/api/apple-photos/album":
             qs = urllib.parse.parse_qs(parsed.query)
             album = (qs.get("name") or [""])[0]
-            limit = int((qs.get("limit") or ["0"])[0])
+            def _int_param(key, default):
+                try:
+                    return int((qs.get(key) or [str(default)])[0])
+                except (TypeError, ValueError):
+                    return default
+            # No params at all -> legacy "whole album" behaviour; otherwise paginate (default 24).
+            if "limit" not in qs and "offset" not in qs:
+                limit = 0
+            else:
+                limit = _int_param("limit", AP_PAGE_SIZE)
+            offset = max(0, _int_param("offset", 0))
             refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
-            items = get_apple_photos_album_items(album, limit=limit, force_refresh=refresh)
-            return self.send_json({"album": album, "items": items, "total": len(items)})
+            page = get_apple_photos_album_page(album, offset=offset, limit=limit, force_refresh=refresh)
+            return self.send_json(page)
 
         if path == "/api/stories":
             db = load_db()

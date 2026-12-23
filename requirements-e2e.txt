@@ -1,0 +1,4 @@
+# Front-end E2E tests (Playwright for Python + pytest)
+playwright>=1.60
+pytest>=8
+pytest-playwright>=0.7

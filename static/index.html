@@ -8,7 +8,7 @@
   <link rel="icon" type="image/png" sizes="64x64" href="/static/favicon-64.png?v=5" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=5" />
   <link rel="manifest" href="/static/manifest.json" />
-  <link rel="stylesheet" href="/static/app.css?v=6" />
+  <link rel="stylesheet" href="/static/app.css?v=11" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -77,12 +77,12 @@
         </div>
 
         <div class="toolbar-center">
-          <div class="zoom-control" title="Tile Size">
-            <span class="zoom-ico">−</span>
-            <input type="range" id="zoomSlider" min="150" max="360" value="250" />
-            <span class="zoom-ico">+</span>
+          <div class="photos-panel-size-group home-size-group" id="homeCardSizeGroup" role="group" aria-label="Card size" title="Card size">
+            <button type="button" class="size-pill-btn" data-size="1" aria-pressed="false" title="Small cards">S</button>
+            <button type="button" class="size-pill-btn" data-size="2" aria-pressed="false" title="Medium cards">M</button>
+            <button type="button" class="size-pill-btn active" data-size="3" aria-pressed="true" title="Large cards (default)">L</button>
+            <button type="button" class="size-pill-btn" data-size="4" aria-pressed="false" title="Extra large cards">XL</button>
           </div>
-          <button class="pill-btn" id="aspectToggle" title="Toggle Portrait / Square / Full Fit">Portrait</button>
         </div>
 
         <div class="toolbar-right">
@@ -91,9 +91,11 @@
             <input type="search" id="searchInput" placeholder="Search stories, people, tags…" />
           </div>
           <select id="sortSelect" class="mac-select" title="Sort">
-            <option value="random" selected>Randomize</option>
-            <option value="actress-asc">Actress A–Z</option>
+            <option value="actress-asc" selected>Actress A–Z</option>
             <option value="actress-desc">Actress Z–A</option>
+            <option value="random">Randomize</option>
+            <option value="photos-desc">Most Photos</option>
+            <option value="photos-asc">Fewest Photos</option>
             <option value="newest">Newest Added</option>
             <option value="recent">Recently Read</option>
             <option value="title">Title A–Z</option>
@@ -143,10 +145,8 @@
       </div>
 
       <div class="reader-bar-right">
-        <button class="reader-btn" id="readerAddPhotoBtn" title="Upload photos from your computer">+ Add Photo</button>
-          <button class="reader-btn" id="readerApplePhotosBtn" title="Add photos from Apple Photos">📷 Apple Photos</button>
           <button class="reader-btn" id="readerRedistributeBtn" title="Evenly redistribute all photos across the story">⇄ Redistribute</button>
-          <button class="reader-btn" id="stripToggleBtn" title="Toggle Bottom Photo Strip">▤ Strip</button>
+          <button class="reader-btn" id="readerPhotosPanelBtn" title="Toggle Photos Panel (Apple Photos &amp; Story Photos)" aria-pressed="false">🖼 Photos Panel</button>
         <button class="reader-btn" id="readerFav" title="Favorite">♡</button>
         <button class="reader-btn" id="readerPrev" title="Previous Story (←)">←</button>
         <button class="reader-btn" id="readerNext" title="Next Story (→)">→</button>
@@ -157,14 +157,51 @@
       </div>
     </div>
 
-    <div class="reader-body">
+    <div class="reader-body" id="readerBody">
       <iframe id="readerFrame" class="reader-frame" title="Story Reader"></iframe>
       <div id="readerPhotosView" class="reader-photos-view hidden"></div>
-    </div>
 
-    <!-- Collapsible Bottom Photo Strip -->
-    <div class="photo-strip-bar hidden" id="photoStripBar">
-      <div class="photo-strip-track" id="photoStripTrack"></div>
+      <!-- Right-hand Photos Panel (replaces the old bottom Photo Strip) -->
+      <aside class="photos-panel hidden" id="photosPanel" aria-label="Photos Panel">
+        <div class="photos-panel-head">
+          <div class="segmented photos-panel-tabs" id="photosPanelTabs" role="tablist">
+            <button type="button" class="seg-btn active" data-panel-tab="story" id="panelTabStory" role="tab">Story Photos (0)</button>
+            <button type="button" class="seg-btn" data-panel-tab="apple" id="panelTabApple" role="tab">Apple Photos</button>
+          </div>
+          <div class="photos-panel-size-group" id="photosPanelSizeGroup" role="group" aria-label="Photo size">
+            <button type="button" class="size-pill-btn" data-size="1" aria-pressed="false" title="Small (4 columns)">S</button>
+            <button type="button" class="size-pill-btn" data-size="2" aria-pressed="false" title="Medium (3 columns)">M</button>
+            <button type="button" class="size-pill-btn active" data-size="3" aria-pressed="true" title="Large (2 columns)">L</button>
+            <button type="button" class="size-pill-btn" data-size="4" aria-pressed="false" title="Extra Large (1 column)">XL</button>
+          </div>
+          <button type="button" class="icon-btn photos-panel-close" id="photosPanelClose" title="Close Photos Panel (Esc)">✕</button>
+        </div>
+
+        <!-- Tab 2: Apple Photos -->
+        <div class="photos-panel-pane hidden" id="panelApplePane" role="tabpanel">
+          <div class="panel-ap-controls">
+            <select id="panelApAlbumSelect" class="mac-select" title="Apple Photos album"></select>
+            <label class="panel-ap-hide"><input type="checkbox" id="panelApHideAdded" /> Hide added</label>
+            <button type="button" class="reader-btn" id="panelApReloadBtn" title="Reload this album from Apple Photos">↻</button>
+          </div>
+          <div class="panel-ap-scroll" id="panelApScroll">
+            <div class="ap-status">Choose an Apple Photos album above.</div>
+          </div>
+          <div class="photos-panel-footer panel-ap-footer" id="panelApFooter"></div>
+        </div>
+
+        <!-- Tab 1 (default): Story Photos -->
+        <div class="photos-panel-pane" id="panelStoryPane" role="tabpanel">
+          <div class="panel-story-head">
+            <span id="panelStoryCount">0 photos in this story</span>
+            <button type="button" class="panel-undo-btn hidden" id="panelStoryUndoBtn" title="Restore last removed photo">↩ Undo (0)</button>
+          </div>
+          <div class="panel-story-scroll" id="panelStoryScroll"></div>
+          <div class="photos-panel-footer">
+            <button type="button" class="secondary-btn" id="panelAddFromMacBtn" title="Upload photos from your computer">+ Add from Mac</button>
+          </div>
+        </div>
+      </aside>
     </div>
   </div>
 
@@ -349,34 +386,10 @@
     </div>
   </div>
 
-  <!-- Apple Photos Picker Modal -->
-  <div class="modal-overlay hidden" id="applePhotosOverlay">
-    <div class="modal-card ap-modal-card">
-      <div class="modal-header">
-        <h2>Add from Apple Photos</h2>
-        <button class="icon-btn" id="apClose">✕</button>
-      </div>
-      <div class="ap-controls">
-        <select id="apAlbumSelect"></select>
-        <input type="search" id="apAlbumFilter" placeholder="Filter albums…" />
-        <button type="button" class="secondary-btn" id="apRefreshBtn">↻ Reload</button>
-      </div>
-      <div class="ap-grid-wrap" id="apGridWrap">
-        <div class="ap-status">Choose an Apple Photos album above.</div>
-      </div>
-      <div class="modal-footer">
-        <span id="apSelectedCount" style="color:var(--text-secondary);font-size:13px;">0 selected</span>
-        <div class="spacer"></div>
-        <button type="button" class="secondary-btn" id="apCancel">Cancel</button>
-        <button type="button" class="primary-btn" id="apAddSelectedBtn" disabled>Add Selected to Story</button>
-      </div>
-    </div>
-  </div>
-
   <!-- Toast -->
   <div class="toast hidden" id="toast"></div>
 
   <input type="file" id="readerAddPhotosInput" accept="image/*" multiple hidden />
-  <script src="/static/app.js?v=7"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>
