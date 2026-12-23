@@ -324,5 +324,81 @@ class SerializeGalleryTests(unittest.TestCase):
         self.assertEqual(len(out["gallery"]), 2)
 
 
+class RedistributeAndUndoTests(unittest.TestCase):
+    def test_redistribute_images_spreads_clustered_photos(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        story = os.path.join(tmp.name, "story.html")
+        photos = []
+        for name, size in [("a.png", (1200, 700)), ("b.png", (700, 1200)), ("c.png", (160, 90))]:
+            path = os.path.join(tmp.name, name)
+            write_png(path, size[0], size[1])
+            photos.append(path)
+        pathlib.Path(story).write_text(
+            """<!DOCTYPE html>
+<html><body>
+  <h1>Clustered</h1>
+  <p>Paragraph one.</p>
+  <p>Paragraph two.</p>
+  <p>Paragraph three.</p>
+  <p>Paragraph four.</p>
+  <p>Paragraph five.</p>
+  <p>Paragraph six.</p>
+  <figure><img src="a.png" /></figure>
+  <figure><img src="b.png" /></figure>
+  <figure><img src="c.png" /></figure>
+  <p>THE-END</p>
+  <p class="meta">Source: archive</p>
+</body></html>
+""",
+            encoding="utf-8",
+        )
+        count = server.redistribute_images_in_html_file(story)
+        html = pathlib.Path(story).read_text(encoding="utf-8")
+        self.assertEqual(count, 3)
+        positions = figure_positions(html)
+        self.assertEqual(len(positions), 3)
+        self.assertGreater(positions[1] - positions[0], 20)
+        self.assertGreater(positions[2] - positions[1], 20)
+        self.assertLess(positions[-1], html.find("THE-END"))
+        self.assertIn("sg-photo-landscape", html)
+        self.assertIn("sg-photo-portrait", html)
+        self.assertIn("sg-photo-small", html)
+
+    def test_photo_undo_stack_restores_html_snapshot(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        story = os.path.join(tmp.name, "story.html")
+        photo = os.path.join(tmp.name, "keep.png")
+        write_png(photo, 800, 500)
+        original = """<!DOCTYPE html>
+<html><body>
+  <h1>Undo Tale</h1>
+  <p>Keep this paragraph.</p>
+  <figure class="story-added-photo"><img src="keep.png" /></figure>
+  <p>THE-END</p>
+</body></html>
+"""
+        pathlib.Path(story).write_text(original, encoding="utf-8")
+        undo_id = "undo-test-1"
+        server.PHOTO_UNDO_STACK[undo_id] = {
+            "story_id": "story-undo",
+            "html_path": story,
+            "html_raw": original,
+            "gallery_paths": [photo],
+            "cover_path": photo,
+            "target": photo,
+        }
+        server.PHOTO_UNDO_ORDER.append(undo_id)
+        removed = server.remove_image_from_html_file(story, photo)
+        self.assertTrue(removed)
+        self.assertNotIn("keep.png", pathlib.Path(story).read_text(encoding="utf-8"))
+        snap = server.PHOTO_UNDO_STACK.pop(undo_id)
+        pathlib.Path(snap["html_path"]).write_text(snap["html_raw"], encoding="utf-8")
+        restored = pathlib.Path(story).read_text(encoding="utf-8")
+        self.assertIn("keep.png", restored)
+        self.assertEqual(restored, original)
+
+
 if __name__ == "__main__":
     unittest.main()

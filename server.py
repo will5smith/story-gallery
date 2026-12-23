@@ -28,6 +28,8 @@ UPLOAD_STORIES = os.path.join(BASE_DIR, "uploads", "stories")
 UPLOAD_GALLERY = os.path.join(BASE_DIR, "uploads", "gallery")
 DB_PATH = os.path.join(DATA_DIR, "stories.json")
 PORT = int(os.environ.get("STORY_GALLERY_PORT", "8765"))
+PHOTO_UNDO_STACK = {}  # undo_id -> {story_id, html_path, html_raw, gallery_paths, cover_path, target}
+PHOTO_UNDO_ORDER = []
 
 sys.path.insert(0, BASE_DIR)
 import sync_story  # noqa: E402
@@ -210,9 +212,9 @@ def render_editable_html(story):
     sid_json = json.dumps(story["id"])
     inject = f"""
 <style id="sg-inline-style">
-.sg-img-wrap {{ position: relative; display: inline-block; max-width: 100%; }}
-.sg-img-wrap > img {{ display: block; max-width: 100%; }}
-.story-added-photo .sg-img-wrap {{ display: inline-block; position: relative; width: fit-content; max-width: 100%; margin: 0 auto; }}
+.sg-img-wrap {{ position: relative; display: block; width: fit-content; max-width: 100%; margin: 16px auto; }}
+.sg-img-wrap > img {{ display: block; max-width: 100%; margin: 0 auto; }}
+.story-added-photo .sg-img-wrap {{ display: block; position: relative; width: fit-content; max-width: 100%; margin: 0 auto; }}
 .story-added-photo.sg-photo-landscape:not(.sg-photo-small) .sg-img-wrap {{ width: 100%; }}
 .story-added-photo .sg-img-wrap > img {{ width: auto; max-width: 100%; height: auto; }}
 .sg-img-del {{
@@ -296,7 +298,7 @@ def render_editable_html(story):
             if (fig && fig.querySelectorAll("img").length <= 1) fig.remove();
             else wrap.remove();
             if (window.parent && window.parent !== window) {{
-              window.parent.postMessage({{ type: "story-updated", story: data.story, message: "Photo removed from story." }}, "*");
+              window.parent.postMessage({{ type: "story-updated", story: data.story, message: "Photo removed from story.", undo_id: data.undo_id || "", removed_path: sgPath }}, "*");
             }}
           }} else {{
             btn.disabled = false;
@@ -530,6 +532,70 @@ def remove_block_from_html_file(html_path, block_id="", block_index=-1):
     updated = raw[:s_off] + raw[e_off:]
     pathlib.Path(html_path).write_text(updated, encoding="utf-8")
     return True
+
+
+
+def redistribute_images_in_html_file(html_path):
+    html_path = expand_path(html_path)
+    if not html_path or not os.path.isfile(html_path):
+        return 0
+    html_dir = os.path.dirname(html_path)
+    raw = pathlib.Path(html_path).read_text(encoding="utf-8", errors="ignore")
+
+    # 1. Collect all unique images in order of appearance
+    seen = set()
+    photo_paths = []
+    for m in re.finditer(r'<img\b[^>]*\bsrc\s*=\s*(["\'])([^"\']+)\1[^>]*>', raw, flags=re.I):
+        src = m.group(2).strip()
+        if not src:
+            continue
+        norm = normalize_img_key(src, html_dir)
+        key = norm.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        photo_paths.append(norm if (norm and not norm.startswith(("http://", "https://")) and os.path.isfile(norm)) else src)
+
+    if not photo_paths:
+        return 0
+
+    # 2. Strip existing single-image <figure> wrappers and standalone <img> tags
+    def strip_single_img_figure(m):
+        block = m.group(0)
+        imgs = re.findall(r'<img\b', block, flags=re.I)
+        if len(imgs) >= 1 and not re.sub(r'<[^>]+>', '', block).strip():
+            return ""
+        return block
+
+    cleaned = re.sub(r'<figure\b[^>]*>.*?</figure>', strip_single_img_figure, raw, flags=re.I | re.S)
+    cleaned = re.sub(r'<img\b[^>]*>', '', cleaned, flags=re.I)
+    # Remove empty paragraphs/breaks left behind by stripped images
+    cleaned = re.sub(r'<p\b[^>]*>(?:\s|&nbsp;|<br\s*/?>)*</p>', '', cleaned, flags=re.I)
+
+    # 3. Re-insert evenly across .post-content paragraph slots with size-aware layout
+    figures = []
+    for p in photo_paths:
+        src = _photo_src_for_html(p, html_dir)
+        dims = None if p.startswith(("http://", "https://")) else read_image_dimensions(p)
+        width = dims[0] if dims else None
+        height = dims[1] if dims else None
+        figures.append(photo_figure_html(src, width, height))
+
+    slots = find_story_insertion_slots(cleaned)
+    slot_indexes = choose_spread_slot_indexes(len(figures), len(slots))
+    grouped = {}
+    for fig, slot_idx in zip(figures, slot_indexes):
+        grouped.setdefault(slot_idx, []).append(fig)
+
+    updated = cleaned
+    for slot_idx in sorted(grouped.keys(), reverse=True):
+        offset = slots[min(slot_idx, len(slots) - 1)]
+        snippet = "\n" + "\n".join(grouped[slot_idx]) + "\n"
+        updated = updated[:offset] + snippet + updated[offset:]
+
+    updated = ensure_story_photo_styles(updated)
+    pathlib.Path(html_path).write_text(updated, encoding="utf-8")
+    return len(figures)
 
 
 def remove_image_from_html_file(html_path, target_path):
@@ -1598,15 +1664,78 @@ class GalleryHandler(BaseHTTPRequestHandler):
             save_db(db)
             return self.send_json({"story": serialize_story(item)}, status=201)
 
-        m_img = re.match(r"^/api/stories/([^/]+)/html-images/(add|remove)$", path)
+        m_img = re.match(r"^/api/stories/([^/]+)/html-images/(add|remove|undo|redistribute)$", path)
         if m_img:
             sid, action = urllib.parse.unquote(m_img.group(1)), m_img.group(2)
             body = self.read_json_body()
             db = load_db()
             for s in db.get("stories", []):
                 if s["id"] == sid:
+                    if action == "redistribute":
+                        hp_exp = expand_path(s.get("html_path") or "")
+                        if not hp_exp or not os.path.isfile(hp_exp):
+                            return self.send_json({"error": "No HTML file for this story"}, status=400)
+                        undo_id = uuid.uuid4().hex[:12]
+                        prev_html = pathlib.Path(hp_exp).read_text(encoding="utf-8", errors="ignore")
+                        PHOTO_UNDO_STACK[undo_id] = {
+                            "story_id": sid,
+                            "html_path": hp_exp,
+                            "html_raw": prev_html,
+                            "gallery_paths": list(s.get("gallery_paths") or []),
+                            "cover_path": s.get("cover_path", ""),
+                            "target": "",
+                        }
+                        PHOTO_UNDO_ORDER.append(undo_id)
+                        while len(PHOTO_UNDO_ORDER) > 60:
+                            old_uid = PHOTO_UNDO_ORDER.pop(0)
+                            PHOTO_UNDO_STACK.pop(old_uid, None)
+                        count = redistribute_images_in_html_file(hp_exp)
+                        return self.send_json({"story": serialize_story(s), "count": count, "undo_id": undo_id})
+
+                    if action == "undo":
+                        uid = (body.get("undo_id") or "").strip()
+                        fallback_path = (body.get("path") or "").strip()
+                        snap = PHOTO_UNDO_STACK.pop(uid, None) if uid else None
+                        if snap and snap.get("story_id") == sid:
+                            hp = snap.get("html_path") or ""
+                            if hp and snap.get("html_raw") is not None:
+                                pathlib.Path(hp).write_text(snap["html_raw"], encoding="utf-8")
+                            s["gallery_paths"] = list(snap.get("gallery_paths") or [])
+                            s["cover_path"] = snap.get("cover_path", s.get("cover_path", ""))
+                            s["updated_at"] = int(time.time())
+                            save_db(db)
+                            return self.send_json({"story": serialize_story(s), "restored": True})
+                        if fallback_path:
+                            if s.get("html_path"):
+                                add_images_to_html_file(s["html_path"], [fallback_path])
+                            g = list(s.get("gallery_paths") or [])
+                            if fallback_path not in g:
+                                g.append(fallback_path)
+                            s["gallery_paths"] = g
+                            s["updated_at"] = int(time.time())
+                            save_db(db)
+                            return self.send_json({"story": serialize_story(s), "restored": True})
+                        return self.send_json({"error": "Nothing to undo"}, status=404)
+
                     if action == "remove":
                         target = (body.get("path") or "").strip()
+                        undo_id = uuid.uuid4().hex[:12]
+                        hp_exp = expand_path(s.get("html_path") or "")
+                        prev_html = None
+                        if hp_exp and os.path.isfile(hp_exp):
+                            prev_html = pathlib.Path(hp_exp).read_text(encoding="utf-8", errors="ignore")
+                        PHOTO_UNDO_STACK[undo_id] = {
+                            "story_id": sid,
+                            "html_path": hp_exp,
+                            "html_raw": prev_html,
+                            "gallery_paths": list(s.get("gallery_paths") or []),
+                            "cover_path": s.get("cover_path", ""),
+                            "target": target,
+                        }
+                        PHOTO_UNDO_ORDER.append(undo_id)
+                        while len(PHOTO_UNDO_ORDER) > 60:
+                            old_uid = PHOTO_UNDO_ORDER.pop(0)
+                            PHOTO_UNDO_STACK.pop(old_uid, None)
                         removed_html = False
                         if s.get("html_path"):
                             removed_html = remove_image_from_html_file(s["html_path"], target)
@@ -1623,7 +1752,7 @@ class GalleryHandler(BaseHTTPRequestHandler):
                         if cov_norm == target_norm or (target_base and not cov_norm.startswith(("http://", "https://")) and os.path.basename(cov_norm) == target_base):
                             s["cover_path"] = new_gallery[0] if new_gallery else ""
                         save_db(db)
-                        return self.send_json({"story": serialize_story(s), "removed_from_html": removed_html})
+                        return self.send_json({"story": serialize_story(s), "removed_from_html": removed_html, "undo_id": undo_id})
                     else:
                         raw_paths = body.get("paths") or []
                         saved_paths = [copy_photo_to_story_library(p, s) for p in raw_paths if p]
