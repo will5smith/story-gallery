@@ -297,6 +297,10 @@ def render_editable_html(story):
   backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
 }}
 .sg-sel-bar:hover {{ background: #ff3b30; }}
+.sg-sel-bar .sg-sel-key {{
+  display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 5px;
+  border: 1px solid rgba(255,255,255,0.35); font-size: 11px; font-weight: 500; opacity: 0.8;
+}}
 </style>
 <script id="sg-inline-script">
 (function() {{
@@ -395,10 +399,13 @@ def render_editable_html(story):
     const bar = document.createElement("button");
     bar.type = "button";
     bar.className = "sg-sel-bar";
-    bar.textContent = "✕ Remove Selected Text";
+    const BAR_LABEL = '✕ Remove Selected Text <span class="sg-sel-key" aria-hidden="true">⌫</span>';
+    bar.innerHTML = BAR_LABEL;
+    bar.title = "Remove the highlighted text (Backspace ⌫ or Delete)";
     document.body.appendChild(bar);
     let savedText = "";
     let savedRange = null;
+    let removing = false;
 
     function hideBar() {{ bar.style.display = "none"; }}
 
@@ -426,7 +433,7 @@ def render_editable_html(story):
         if (!rect || (rect.width === 0 && rect.height === 0)) {{ hideBar(); return; }}
         bar.style.display = "block";
         const top = Math.max(10, rect.top - 40);
-        const left = Math.min(window.innerWidth - 200, Math.max(10, rect.left + rect.width / 2 - 90));
+        const left = Math.min(window.innerWidth - bar.offsetWidth - 10, Math.max(10, rect.left + rect.width / 2 - bar.offsetWidth / 2));
         bar.style.top = top + "px";
         bar.style.left = left + "px";
       }}, 15);
@@ -436,10 +443,9 @@ def render_editable_html(story):
       if (e.target !== bar && !bar.contains(e.target)) hideBar();
     }});
 
-    bar.addEventListener("click", async (e) => {{
-      e.preventDefault();
-      e.stopPropagation();
-      if (!savedText) return;
+    async function removeSavedSelection() {{
+      if (!savedText || removing) return;
+      removing = true;
       const toRemove = savedText;
       bar.textContent = "Removing…";
       bar.disabled = true;
@@ -464,11 +470,68 @@ def render_editable_html(story):
           window.parent.postMessage({{ type: "story-toast", message: "Error removing text: " + err.message }}, "*");
         }}
       }}
-      bar.textContent = "✕ Remove Selected Text";
+      bar.innerHTML = BAR_LABEL;
       bar.disabled = false;
       savedText = "";
       savedRange = null;
+      removing = false;
       hideBar();
+    }}
+
+    bar.addEventListener("click", (e) => {{
+      e.preventDefault();
+      e.stopPropagation();
+      removeSavedSelection();
+    }});
+
+    // Keyboard shortcut: Backspace (⌫) or Delete removes the highlighted text,
+    // using exactly the same action as the floating "Remove Selected Text" button.
+    function isEditableTarget(el) {{
+      if (!el || el.nodeType !== 1) return false;
+      const tag = (el.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return true;
+      return !!(el.isContentEditable || (el.closest && el.closest("[contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only']")));
+    }}
+
+    function liveSelection() {{
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+      const txt = sel.toString().trim();
+      if (!txt || txt.length < 2) return null;
+      const range = sel.getRangeAt(0);
+      const node = range.commonAncestorContainer;
+      const el = node && node.nodeType === 1 ? node : (node && node.parentElement);
+      if (!el || !document.body.contains(el) || isEditableTarget(el)) return null;
+      return {{ text: txt, range: range.cloneRange() }};
+    }}
+
+    function handleRemoveShortcut(e) {{
+      if (!e || (e.key !== "Backspace" && e.key !== "Delete")) return false;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || e.isComposing) return false;
+      if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return false;
+      if (removing) return false;
+      const live = liveSelection();
+      if (!live) return false;
+      e.preventDefault();
+      e.stopPropagation();
+      savedText = live.text;
+      savedRange = live.range;
+      removeSavedSelection();
+      return true;
+    }}
+
+    document.addEventListener("keydown", handleRemoveShortcut);
+
+    // The parent page forwards Backspace/Delete here when keyboard focus is
+    // outside the reader iframe but text is still highlighted inside it.
+    window.addEventListener("message", (e) => {{
+      if (e.source !== window.parent || !e.data || e.data.type !== "sg-remove-selected-text") return;
+      if (removing) return;
+      const live = liveSelection();
+      if (!live) return;
+      savedText = live.text;
+      savedRange = live.range;
+      removeSavedSelection();
     }});
   }}
   function initAll() {{ enhanceImages(); enhanceBlocks(); initTextRemover(); }}
