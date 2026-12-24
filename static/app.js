@@ -224,6 +224,7 @@
   $("sortSelect").addEventListener("change", (e) => {
     if (homeSection === "actresses" && !actressDetail) {
       actressSort = e.target.value;
+      if (actressSort === "random") reshuffleActresses();
       renderActressesSection();
       return;
     }
@@ -234,6 +235,13 @@
 
   if ($("shuffleBtn")) {
     $("shuffleBtn").addEventListener("click", () => {
+      if (homeSection === "actresses" && !actressDetail) {
+        actressSort = "random";
+        $("sortSelect").value = "random";
+        reshuffleActresses();
+        renderActressesSection();
+        return;
+      }
       sortBy = "random";
       $("sortSelect").value = "random";
       reshuffleStories();
@@ -1493,6 +1501,29 @@
     }
     if (isLocked) return;
 
+    // Backspace (⌫) / Delete with text highlighted inside the HTML reader:
+    // forward to the reader, which runs its normal "Remove Selected Text" action.
+    if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && !e.repeat &&
+        (e.key === "Backspace" || e.key === "Delete") &&
+        !(e.target && e.target.isContentEditable) &&
+        activeReaderId && activeFormat === "html" &&
+        !$("readerOverlay").classList.contains("hidden") &&
+        $("lightboxOverlay").classList.contains("hidden") &&
+        $("pinModalOverlay").classList.contains("hidden") &&
+        $("editorOverlay").classList.contains("hidden")) {
+      try {
+        const frame = $("readerFrame");
+        const doc = frame && frame.contentDocument;
+        const sel = doc && doc.getSelection ? doc.getSelection() : null;
+        const txt = sel && !sel.isCollapsed ? sel.toString().trim() : "";
+        if (txt && txt.length >= 2 && frame.contentWindow) {
+          e.preventDefault();
+          frame.contentWindow.postMessage({ type: "sg-remove-selected-text" }, "*");
+          return;
+        }
+      } catch (_) {}
+    }
+
     if (!$("lightboxOverlay").classList.contains("hidden")) {
       if (e.key === "Escape") closeLightbox();
       if (e.key === "ArrowLeft") $("lightboxPrev").click();
@@ -2053,6 +2084,24 @@
   let actressDetail = ""; // actress name when viewing one actress's stories
   let photosTab = "web"; // web | downloads
   let actressSort = "az";
+  let actressRandomOrderMap = new Map();
+
+  function reshuffleActresses() {
+    const names = buildActressGroups().map((g) => g.name);
+    for (let i = names.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [names[i], names[j]] = [names[j], names[i]];
+    }
+    actressRandomOrderMap = new Map(names.map((name, idx) => [name, idx]));
+  }
+
+  // Shuffle sits next to the sort menu on Stories and on the Actresses grid
+  // (not inside one actress's stories, and not in Photos).
+  function updateShuffleButtonVisibility() {
+    if (!$("shuffleBtn")) return;
+    const show = homeSection === "stories" || (homeSection === "actresses" && !actressDetail);
+    $("shuffleBtn").classList.toggle("hidden", !show);
+  }
   let photosAlbumNames = [];
   let applyingRoute = false;
 
@@ -2116,8 +2165,7 @@
     });
     document.body.dataset.homeSection = homeSection;
     // Toolbar controls that only make sense for the story grid.
-    const storyOnly = homeSection === "stories";
-    ["shuffleBtn"].forEach((id) => { if ($(id)) $(id).classList.toggle("hidden", !storyOnly); });
+    updateShuffleButtonVisibility();
     $("sortSelect").classList.toggle("hidden", homeSection === "photos");
     $("searchInput").placeholder = homeSection === "actresses" ? "Search actresses…"
       : homeSection === "photos" ? (photosTab === "downloads" ? "Filter downloads by filename…" : "Search…") : "Search stories, people, tags…";
@@ -2125,7 +2173,7 @@
       if ($("sortSelect").dataset.mode !== "actresses") {
         $("sortSelect").dataset.mode = "actresses";
         $("sortSelect").innerHTML = '<option value="az">Actress A–Z</option><option value="za">Actress Z–A</option>' +
-          '<option value="stories">Most Stories</option><option value="photos">Most Photos</option>';
+          '<option value="stories">Most Stories</option><option value="photos">Most Photos</option><option value="random">Randomize</option>';
       }
       $("sortSelect").value = actressSort;
     } else if ($("sortSelect").dataset.mode === "actresses") {
@@ -2201,6 +2249,7 @@
   }
 
   function renderActressesSection() {
+    updateShuffleButtonVisibility();
     const grid = $("actressGrid");
     const storyGrid = $("actressStoryGrid");
     const empty = $("actressEmpty");
@@ -2231,7 +2280,13 @@
     grid.classList.remove("hidden");
     let groups = buildActressGroups();
     if (searchQuery) groups = groups.filter((g) => g.name.toLowerCase().includes(searchQuery));
+    if (actressSort === "random" && actressRandomOrderMap.size === 0) reshuffleActresses();
     groups.sort((a, b) => {
+      if (actressSort === "random") {
+        const ra = actressRandomOrderMap.has(a.name) ? actressRandomOrderMap.get(a.name) : 999999;
+        const rb = actressRandomOrderMap.has(b.name) ? actressRandomOrderMap.get(b.name) : 999999;
+        return ra - rb || a.name.localeCompare(b.name);
+      }
       if (actressSort === "za") return b.name.localeCompare(a.name);
       if (actressSort === "stories") return b.stories.length - a.stories.length || a.name.localeCompare(b.name);
       if (actressSort === "photos") return b.photos - a.photos || a.name.localeCompare(b.name);

@@ -3,6 +3,7 @@
 Run with:  ./run-e2e-tests.sh
 """
 import re
+import pytest
 
 from playwright.sync_api import expect
 
@@ -1446,6 +1447,122 @@ def test_remove_text_twice_and_toolbar_undo_text_restores_in_order(page, base_ur
     assert page.errors == []
 
 
+def select_story_text(page, phrase):
+    assert page.evaluate(SELECT_TEXT_JS, phrase), f"could not select {phrase!r}"
+    bar = page.frame_locator("#readerFrame").locator(".sg-sel-bar")
+    expect(bar).to_be_visible()
+    return bar
+
+
+def focus_inside_reader(page):
+    page.evaluate("document.getElementById('readerFrame').contentWindow.focus()")
+
+
+def focus_parent_window(page):
+    # Focus a non-editable reader toolbar control in the parent page.
+    page.evaluate("document.getElementById('readerFav').focus()")
+    assert page.evaluate("document.activeElement && document.activeElement.id") == "readerFav"
+
+
+@pytest.mark.parametrize("sid,key,where", [
+    ("fx-meera", "Backspace", "iframe"),
+    ("fx-kavya", "Delete", "iframe"),
+    ("fx-zoya", "Backspace", "parent"),
+])
+def test_keyboard_shortcut_removes_highlighted_text_and_undo_restores(page, base_url, gallery_server, sid, key, where):
+    phrase = "Paragraph 3 of " + sid.split("-")[1].capitalize()
+    original = gallery_server.read_story_html(sid)
+    assert phrase in original
+    open_home(page, base_url)
+    open_story(page, sid)
+    wait_story_frame_loaded(page, sid)
+    hist_before = page.evaluate("history.length")
+
+    bar = select_story_text(page, phrase)
+    # The floating button advertises the shortcut.
+    expect(bar.locator(".sg-sel-key")).to_have_text("⌫")
+    assert "Backspace" in (bar.get_attribute("title") or "")
+
+    if where == "iframe":
+        focus_inside_reader(page)
+    else:
+        focus_parent_window(page)
+        # Selection inside the iframe survives moving focus to the parent.
+        assert page.evaluate("document.getElementById('readerFrame').contentWindow.getSelection().toString().trim()") == phrase
+
+    with page.expect_response(re.compile(rf"/api/stories/{sid}/html-text/remove$")) as resp:
+        page.keyboard.press(key)
+    assert resp.value.json().get("removed") is True
+    expect(page.frame_locator("#readerFrame").locator("body")).not_to_contain_text(phrase)
+    assert phrase not in gallery_server.read_story_html(sid)
+    # Still on the story (Backspace did not navigate back).
+    expect(page.locator("#readerOverlay")).to_be_visible()
+
+    toast = page.locator("#toast")
+    expect(toast).to_contain_text("Selected text removed from story.")
+    expect(toast.locator(".toast-action-btn")).to_have_text("Undo")
+    expect(page.locator("#readerTextUndoBtn")).to_be_visible()
+
+    with page.expect_response(re.compile(rf"/api/stories/{sid}/html-text/undo$")):
+        page.click("#readerTextUndoBtn")
+    expect(page.locator("#toast")).to_contain_text("Text restored!")
+    wait_story_frame_loaded(page, sid)
+    expect(page.frame_locator("#readerFrame").locator("body")).to_contain_text(phrase)
+    assert gallery_server.read_story_html(sid) == original
+    expect(page.locator("#readerTextUndoBtn")).to_be_hidden()
+    assert page.evaluate("history.length") == hist_before
+    assert page.errors == []
+
+
+def test_backspace_without_selection_deletes_nothing(page, base_url, gallery_server):
+    sid = "fx-ananya"
+    original = gallery_server.read_story_html(sid)
+    open_home(page, base_url)
+    open_story(page, sid)
+    wait_story_frame_loaded(page, sid)
+    removals = []
+    page.on("request", lambda req: removals.append(req.url) if "html-text/remove" in req.url else None)
+
+    focus_inside_reader(page)
+    page.keyboard.press("Backspace")
+    page.keyboard.press("Delete")
+    focus_parent_window(page)
+    page.keyboard.press("Backspace")
+    page.keyboard.press("Delete")
+    page.wait_for_timeout(500)
+
+    assert removals == []
+    expect(page.locator("#readerOverlay")).to_be_visible()
+    expect(page.frame_locator("#readerFrame").locator("body")).to_contain_text("Paragraph 3 of Ananya")
+    assert gallery_server.read_story_html(sid) == original
+    expect(page.locator("#readerTextUndoBtn")).to_be_hidden()
+    assert page.errors == []
+
+
+def test_backspace_in_search_box_does_not_touch_reader_selection(page, base_url, gallery_server):
+    sid = "fx-priya"
+    phrase = "Paragraph 2 of Priya"
+    original = gallery_server.read_story_html(sid)
+    open_home(page, base_url)
+    open_story(page, sid)
+    wait_story_frame_loaded(page, sid)
+    select_story_text(page, phrase)
+    # Typing/editing in a parent input must keep normal Backspace behaviour.
+    page.evaluate("""() => {
+      const inp = document.createElement('input');
+      inp.id = 'sgTestInput';
+      inp.value = 'abc';
+      document.body.appendChild(inp);
+      inp.focus();
+      inp.setSelectionRange(3, 3);
+    }""")
+    page.keyboard.press("Backspace")
+    page.wait_for_timeout(400)
+    assert page.evaluate("document.getElementById('sgTestInput').value") == "ab"
+    assert gallery_server.read_story_html(sid) == original
+    page.evaluate("document.getElementById('sgTestInput').remove()")
+    assert page.errors == []
+
 def test_remove_section_and_undo_restores(page, base_url, gallery_server):
     sid = "fx-priya"
     original = gallery_server.read_story_html(sid)
@@ -1696,7 +1813,7 @@ def test_actresses_section_groups_filters_and_jumps_to_find_web(page, base_url):
 
     # Sorting options for actresses.
     opts = page.locator("#sortSelect option").all_text_contents()
-    assert opts == ["Actress A–Z", "Actress Z–A", "Most Stories", "Most Photos"], opts
+    assert opts == ["Actress A–Z", "Actress Z–A", "Most Stories", "Most Photos", "Randomize"], opts
     page.locator("#sortSelect").select_option("za")
     assert cards.evaluate_all("els => els.map(e => e.dataset.actress)") == sorted(ACTIVE_ACTRESSES, reverse=True)
 
@@ -2282,3 +2399,68 @@ def test_downloads_inline_size_pill_and_full_size_lightbox(page, base_url):
     expect(lb).to_be_hidden()
     expect(page.locator("#dlSelectedCount")).to_have_text("2 selected")
     assert not page.errors, page.errors
+
+
+# --- Actresses view: Shuffle ---------------------------------------------------
+ACTRESS_CARDS = "#actressGrid .actress-card"
+
+
+def _actress_card_names(page):
+    return page.locator(ACTRESS_CARDS).evaluate_all("els => els.map(e => e.dataset.actress)")
+
+
+def test_actresses_view_shuffle_button_permutes_and_sort_restores(page, base_url):
+    open_home(page, base_url)
+    expect(page.locator("#shuffleBtn")).to_be_visible()
+    page.click("#sectionActressesBtn")
+    expect(page.locator("#actressesWrap")).to_be_visible()
+    shuffle = page.locator("#shuffleBtn")
+    expect(shuffle).to_be_visible()
+    expect(shuffle).to_have_text("🔀 Shuffle")
+    expect(page.locator("#sortSelect")).to_have_value("az")
+    assert _actress_card_names(page) == sorted(ACTIVE_ACTRESSES)
+
+    shuffle.click()
+    expect(page.locator("#sortSelect")).to_have_value("random")
+    expect(page.locator(ACTRESS_CARDS)).to_have_count(len(ACTIVE_ACTRESSES))
+    orders = {tuple(_actress_card_names(page))}
+    for _ in range(20):
+        shuffle.click()
+        expect(page.locator(ACTRESS_CARDS)).to_have_count(len(ACTIVE_ACTRESSES))
+        orders.add(tuple(_actress_card_names(page)))
+    expect(page.locator("#sortSelect")).to_have_value("random")
+    assert len(orders) > 1, "Shuffle never changed the actress card order"
+    assert sorted(_actress_card_names(page)) == sorted(ACTIVE_ACTRESSES)
+
+    # Shuffled order stays put while searching / clearing the search.
+    shuffled = _actress_card_names(page)
+    page.fill("#searchInput", "")
+    page.locator("#searchInput").press("a")
+    page.fill("#searchInput", "")
+    assert _actress_card_names(page) == shuffled
+
+    # Switching back to A-Z restores alphabetical order.
+    page.select_option("#sortSelect", "az")
+    assert _actress_card_names(page) == sorted(ACTIVE_ACTRESSES)
+    page.select_option("#sortSelect", "za")
+    assert _actress_card_names(page) == sorted(ACTIVE_ACTRESSES, reverse=True)
+    # Picking Randomize from the sort menu shuffles too.
+    page.select_option("#sortSelect", "random")
+    assert sorted(_actress_card_names(page)) == sorted(ACTIVE_ACTRESSES)
+    page.select_option("#sortSelect", "az")
+    assert _actress_card_names(page) == sorted(ACTIVE_ACTRESSES)
+
+    # Inside one actress's stories, Shuffle stays hidden (scoped to the grid).
+    page.locator('#actressGrid .actress-card[data-actress="Kavya"]').click()
+    expect(page.locator("#actressDetailBar")).to_be_visible()
+    expect(shuffle).to_be_hidden()
+    page.click("#actressBackBtn")
+    expect(page.locator(ACTRESS_CARDS)).to_have_count(len(ACTIVE_ACTRESSES))
+    expect(shuffle).to_be_visible()
+
+    # Photos hides Shuffle; Stories shows it again.
+    page.click("#sectionPhotosBtn")
+    expect(shuffle).to_be_hidden()
+    page.click("#sectionStoriesBtn")
+    expect(shuffle).to_be_visible()
+    assert page.errors == []
