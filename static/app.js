@@ -14,6 +14,45 @@
   const $ = (id) => document.getElementById(id);
 
   const removedPhotoUndoByStory = {};
+  const removedTextUndoByStory = {};
+  if ($("readerTextUndoBtn")) $("readerTextUndoBtn").addEventListener("click", () => undoLastTextRemoval(activeReaderId));
+
+  function refreshTextUndoButton() {
+    const btn = $("readerTextUndoBtn");
+    if (!btn) return;
+    const stack = (activeReaderId && removedTextUndoByStory[activeReaderId]) || [];
+    btn.classList.toggle("hidden", !stack.length || $("readerOverlay").classList.contains("hidden"));
+    btn.textContent = stack.length > 1 ? "↩ Undo Text (" + stack.length + ")" : "↩ Undo Text";
+    const last = stack[stack.length - 1];
+    btn.title = last && last.kind === "section"
+      ? "Restore the last removed section"
+      : "Restore the last removed text";
+  }
+
+  async function undoLastTextRemoval(storyId) {
+    const sid = storyId || activeReaderId;
+    const stack = removedTextUndoByStory[sid] || [];
+    if (!stack.length) return;
+    const entry = stack.pop();
+    refreshTextUndoButton();
+    try {
+      const res = await api("/api/stories/" + sid + "/html-text/undo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ undo_id: entry.undo_id || "" }),
+      });
+      if (res && res.story) {
+        updateLocalStory(res.story);
+        if (activeReaderId === sid && activeFormat === "html" && res.story.html_url) {
+          setReaderFrameUrl(res.story.html_url + "?t=" + Date.now());
+        }
+        showToast(entry.kind === "section" ? "Section restored!" : "Text restored!");
+      }
+    } catch (err) {
+      showToast("Could not undo — that removal can no longer be restored.");
+    }
+    refreshTextUndoButton();
+  }
 
   function showToast(msg, action) {
     const t = $("toast");
@@ -211,7 +250,7 @@
           stack.push({ undo_id: res.undo_id || "", path: "" });
           updateLocalStory(res.story);
           if (activeFormat === "html" && res.story.html_url) {
-            $("readerFrame").src = res.story.html_url + "?t=" + Date.now();
+            setReaderFrameUrl(res.story.html_url + "?t=" + Date.now());
           }
           showToast(`Redistributed ${res.count || 0} photos evenly across the story.`, {
             label: "Undo",
@@ -288,8 +327,17 @@
   function formatAllowed(s, fmt) {
     if (fmt === "html") return !!s.has_html;
     if (fmt === "pdf") return !!s.has_pdf;
-    if (fmt === "photos") return true;
     return false;
+  }
+
+  // Default reader format: HTML, else PDF, else "none" (story has no HTML/PDF file).
+  // Legacy "photos" URLs are not allowed any more, so they fall back to the default.
+  function defaultFormat(s) {
+    return s.has_html ? "html" : (s.has_pdf ? "pdf" : "none");
+  }
+
+  function urlFormat(fmt) {
+    return fmt === "html" || fmt === "pdf" ? fmt : "";
   }
 
   async function syncReaderFromUrl() {
@@ -310,6 +358,9 @@
         syncReaderChrome(s);
         loadReaderView(s);
         renderPhotosPanel(s);
+      } else if (target.fmt && target.fmt !== urlFormat(activeFormat)) {
+        // Legacy/unavailable format in the URL (e.g. fmt=photos): normalize the hash.
+        writeStoryUrl(s.id, urlFormat(activeFormat), "replace");
       }
       return;
     }
@@ -561,16 +612,18 @@
     if (!s) return;
     const wasOpen = !!activeReaderId && !$("readerOverlay").classList.contains("hidden");
     activeReaderId = id;
-    activeFormat = s.has_html ? "html" : (s.has_pdf ? "pdf" : "photos");
+    activeFormat = defaultFormat(s);
     if (opts.format && formatAllowed(s, opts.format)) activeFormat = opts.format;
     // Opening from the homepage adds a history entry (so Back closes the reader);
     // switching stories inside the reader or restoring from the URL replaces it.
-    if (opts.fromHistory || wasOpen) writeStoryUrl(id, activeFormat, "replace");
-    else writeStoryUrl(id, activeFormat, "push");
-    panelOpen = false;
+    if (opts.fromHistory || wasOpen) writeStoryUrl(id, urlFormat(activeFormat), "replace");
+    else writeStoryUrl(id, urlFormat(activeFormat), "push");
+    // Stories without an HTML/PDF file show a placeholder and open the Photos Panel automatically.
+    panelOpen = activeFormat === "none";
     panelTab = "story";
     panelStoryId = null;
     $("readerOverlay").classList.remove("hidden");
+    refreshTextUndoButton();
     syncReaderChrome(s);
     loadReaderView(s);
     renderPhotosPanel(s);
@@ -588,11 +641,10 @@
     $("readerFav").textContent = s.favorite ? "♥" : "♡";
     $("readerFav").classList.toggle("is-fav", !!s.favorite);
 
-    const gLen = (s.gallery || []).length;
     $("segPdf").classList.toggle("hidden", !s.has_pdf);
     $("segHtml").classList.toggle("hidden", !s.has_html);
-    $("segPhotos").classList.remove("hidden");
-    $("segPhotos").textContent = `Photos (${gLen})`;
+    // Nothing to switch between when the story has no HTML/PDF file.
+    $("formatSwitch").classList.toggle("hidden", !s.has_pdf && !s.has_html);
 
     $("formatSwitch").querySelectorAll(".seg-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.fmt === activeFormat);
@@ -629,9 +681,9 @@
       prev_cover_path: s.has_html ? null : (s.cover_path || ""),
     });
     updateLocalStory(res.story);
-    if (activeFormat === "photos") loadReaderView(res.story);
+    if (activeFormat === "none") loadReaderView(res.story);
     else if (activeFormat === "html" && res.story.html_url) {
-      $("readerFrame").src = res.story.html_url + "?t=" + Date.now();
+      setReaderFrameUrl(res.story.html_url + "?t=" + Date.now());
     }
     showToast(res.removed_from_html ? "Photo removed from story & gallery." : "Photo removed from gallery.", {
       label: "Undo",
@@ -673,9 +725,9 @@
           syncLightbox();
         }
       }
-      if (activeFormat === "photos") loadReaderView(res.story);
+      if (activeFormat === "none") loadReaderView(res.story);
       else if (activeFormat === "html" && res.story.html_url) {
-        $("readerFrame").src = res.story.html_url + "?t=" + Date.now();
+        setReaderFrameUrl(res.story.html_url + "?t=" + Date.now());
       }
       showToast("Photo restored!");
     }
@@ -702,9 +754,9 @@
       });
     }
     updateLocalStory(res.story);
-    if (activeFormat === "photos") loadReaderView(res.story);
+    if (activeFormat === "none") loadReaderView(res.story);
     else if (activeFormat === "html" && res.story.html_url) {
-      $("readerFrame").src = res.story.html_url + "?t=" + Date.now();
+      setReaderFrameUrl(res.story.html_url + "?t=" + Date.now());
     }
     const n = newPaths.length;
     showToast(res.added_to_html ? `Added ${n} ${n === 1 ? "photo" : "photos"} to story & gallery!` : `Added ${n} ${n === 1 ? "photo" : "photos"}!`);
@@ -712,7 +764,17 @@
 
   window.addEventListener("message", (e) => {
     if (e.data && e.data.type === "story-updated" && e.data.story) {
-      if (e.data.undo_id || e.data.removed_path) {
+      if (e.data.text_undo_id) {
+        const sid = e.data.story.id;
+        const stack = (removedTextUndoByStory[sid] = removedTextUndoByStory[sid] || []);
+        stack.push({ undo_id: e.data.text_undo_id, kind: e.data.text_kind || "text" });
+        updateLocalStory(e.data.story);
+        refreshTextUndoButton();
+        showToast(e.data.message || "Selected text removed from story.", {
+          label: "Undo",
+          onClick: () => undoLastTextRemoval(sid),
+        });
+      } else if (e.data.undo_id || e.data.removed_path) {
         const sid = e.data.story.id;
         const stack = (removedPhotoUndoByStory[sid] = removedPhotoUndoByStory[sid] || []);
         stack.push({ undo_id: e.data.undo_id || "", path: e.data.removed_path || "" });
@@ -1094,6 +1156,25 @@
   }
 
   // --- Story Photos tab -------------------------------------------------------
+  function isCoverPath(s, path) {
+    return !!(s && s.cover_path && path && String(s.cover_path).trim() === String(path).trim());
+  }
+  async function setActiveStoryCover(path) {
+    const sid = activeReaderId;
+    if (!sid || !path) return null;
+    const res = await api("/api/stories/" + encodeURIComponent(sid), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cover_path: path }),
+    });
+    if (res && res.story) {
+      updateLocalStory(res.story); // re-renders homepage cards + panel badge
+      if (!$("lightboxOverlay").classList.contains("hidden")) syncLightbox();
+    }
+    showToast("Cover photo updated");
+    return res && res.story;
+  }
+
   function renderPanelStoryPhotos(s) {
     const g = s.gallery || [];
     const undoStack = removedPhotoUndoByStory[s.id] || [];
@@ -1107,17 +1188,30 @@
     const prevScroll = scroll.scrollTop;
     scroll.innerHTML = g.length
       ? '<div class="panel-photo-grid" id="panelStoryGrid">' + g.map((item, i) =>
-          '<div class="panel-photo-card story-panel-card" data-gidx="' + i + '" title="View Photo ' + (i + 1) + '">' +
+          '<div class="panel-photo-card story-panel-card' + (isCoverPath(s, item.path) ? " is-cover" : "") + '" data-gidx="' + i + '" title="View Photo ' + (i + 1) + '">' +
           '<img src="' + esc(item.url) + '" loading="lazy" alt="Story photo ' + (i + 1) + '" />' +
           '<span class="panel-card-index">' + (i + 1) + "</span>" +
-          (item.path === s.cover_path ? '<span class="tile-cover-tag">Cover</span>' : "") +
+          (isCoverPath(s, item.path) ? '<span class="panel-cover-badge" title="Current cover photo">★ Cover</span>' : "") +
+          '<div class="panel-card-actions">' +
+          (isCoverPath(s, item.path) ? "" : '<button type="button" class="panel-setcover-btn" data-coveridx="' + i + '" title="Set as cover photo">★ Set Cover</button>') +
           '<button type="button" class="panel-remove-btn" data-remidx="' + i + '" title="Remove Photo">✕</button>' +
+          "</div>" +
           "</div>").join("") + "</div>"
       : '<div class="ap-status">No photos in this story yet. Use “+ Add from Mac” or the Apple Photos tab to add some.</div>';
     scroll.scrollTop = prevScroll;
 
     scroll.querySelectorAll(".story-panel-card").forEach((card) => {
       card.onclick = async (e) => {
+        const sc = e.target.closest("[data-coveridx]");
+        if (sc) {
+          e.stopPropagation();
+          const item = g[Number(sc.dataset.coveridx)];
+          if (item) {
+            sc.disabled = true;
+            try { await setActiveStoryCover(item.path); } finally { sc.disabled = false; }
+          }
+          return;
+        }
         const rm = e.target.closest("[data-remidx]");
         if (rm) {
           e.stopPropagation();
@@ -1147,75 +1241,41 @@
   });
   $("panelAddFromMacBtn").addEventListener("click", () => $("readerAddPhotosInput").click());
 
+  // History-safe iframe loading: assigning iframe.src on a mounted <iframe>
+  // adds a joint session-history entry, so browser Back would step through old
+  // iframe pages (or about:blank) instead of leaving the story. A fresh <iframe>
+  // whose src is set BEFORE it is inserted into the DOM loads without adding any
+  // history entry.
+  function setReaderFrameUrl(url) {
+    const old = $("readerFrame");
+    const fresh = old.cloneNode(false);
+    fresh.removeAttribute("src");
+    fresh.src = url || "about:blank";
+    old.replaceWith(fresh);
+    return fresh;
+  }
+
   function loadReaderView(s) {
-    if (activeFormat === "photos") {
+    const noFile = $("readerNoFileView");
+    if (activeFormat === "none") {
       $("readerFrame").classList.add("hidden");
-      $("readerFrame").src = "about:blank";
-      const pv = $("readerPhotosView");
-      pv.classList.remove("hidden");
-      const items = s.gallery || [];
-      pv.innerHTML = `
-        <div class="photos-toolbar">
-          <div class="photos-toolbar-left">${items.length} ${items.length === 1 ? "photo" : "photos"} in this story — click any photo to view, set as cover, or remove.</div>
-          <div class="photos-toolbar-right">
-            <button class="secondary-btn" id="pvApplePhotosBtn">📷 Apple Photos</button>
-            <button class="secondary-btn" id="pvUploadBtn">+ Upload Photos</button>
-            <button class="primary-btn" id="pvBrowseBtn">+ Browse Mac…</button>
-          </div>
-        </div>
-        <div class="reader-photos-grid">
-          ${items.map((g, idx) => `
-            <div class="reader-photo-tile" data-gidx="${idx}">
-              <img src="${esc(g.url)}" loading="lazy" />
-              ${g.path === s.cover_path ? '<span class="tile-cover-tag">Cover</span>' : ''}
-              <div class="tile-overlay-btns">
-                <button class="tile-mini-btn cov" data-covidx="${idx}" title="Set as Cover">Cover</button>
-                <button class="tile-mini-btn del" data-delidx="${idx}" title="Remove Photo">✕</button>
-              </div>
-            </div>`).join("")}
+      setReaderFrameUrl("about:blank");
+      noFile.classList.remove("hidden");
+      noFile.innerHTML = `
+        <div class="reader-nofile">
+          <div class="reader-nofile-icon">&#128444;</div>
+          <h2>No story file yet</h2>
+          <p>This story doesn’t have an HTML or PDF file. You can view and manage its photos in the Photos Panel.</p>
+          <button type="button" class="secondary-btn" id="readerNoFilePanelBtn">Open Photos Panel</button>
         </div>`;
-
-      $("pvApplePhotosBtn").onclick = () => openPhotosPanel("apple");
-      $("pvUploadBtn").onclick = () => $("readerAddPhotosInput").click();
-      $("pvBrowseBtn").onclick = async () => {
-        const picked = await pickMacFile("gallery", true);
-        if (picked && picked.items) await addPhotosToActiveStory(picked.items.map((x) => x.path));
-      };
-
-      pv.querySelectorAll(".reader-photo-tile").forEach((el) => {
-        el.onclick = async (e) => {
-          const delBtn = e.target.closest("[data-delidx]");
-          if (delBtn) {
-            e.stopPropagation();
-            const g = items[Number(delBtn.dataset.delidx)];
-            if (g) await removePhotoFromActiveStory(g.path);
-            return;
-          }
-          const covBtn = e.target.closest("[data-covidx]");
-          if (covBtn) {
-            e.stopPropagation();
-            const g = items[Number(covBtn.dataset.covidx)];
-            if (g) {
-              const res = await api(`/api/stories/${s.id}`, {
-                method: "PUT",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ cover_path: g.path }),
-              });
-              updateLocalStory(res.story);
-              loadReaderView(res.story);
-              showToast("Updated cover photo!");
-            }
-            return;
-          }
-          openLightbox(items, Number(el.dataset.gidx));
-        };
-      });
-    } else {
-      $("readerPhotosView").classList.add("hidden");
-      $("readerFrame").classList.remove("hidden");
-      const url = activeFormat === "pdf" ? s.pdf_url : s.html_url;
-      $("readerFrame").src = url || "about:blank";
+      $("readerNoFilePanelBtn").onclick = () => { if (!isPhotosPanelOpen()) openPhotosPanel("story"); };
+      return;
     }
+    noFile.classList.add("hidden");
+    noFile.innerHTML = "";
+    $("readerFrame").classList.remove("hidden");
+    const url = activeFormat === "pdf" ? s.pdf_url : s.html_url;
+    setReaderFrameUrl(url || "about:blank");
   }
 
   $("readerAddPhotosInput").addEventListener("change", async (e) => {
@@ -1260,6 +1320,14 @@
     if (!item) return;
     $("lightboxImg").src = item.url;
     $("lightboxCounter").textContent = `${lightboxIndex + 1} / ${lightboxItems.length}`;
+    const coverBtn = $("lightboxSetCover");
+    if (lightboxSource !== "apple") {
+      const s = stories.find((x) => x.id === activeReaderId);
+      const isCover = isCoverPath(s, item.path);
+      coverBtn.textContent = isCover ? "★ Current Cover" : "★ Set as Cover";
+      coverBtn.disabled = isCover;
+      coverBtn.classList.toggle("is-current-cover", isCover);
+    }
   }
 
   function closeLightbox() {
@@ -1278,23 +1346,18 @@
   });
   $("lightboxSetCover").addEventListener("click", async () => {
     const item = lightboxItems[lightboxIndex];
-    if (!item || !activeReaderId) return;
-    const res = await api(`/api/stories/${activeReaderId}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cover_path: item.path }),
-    });
-    updateLocalStory(res.story);
-    showToast("Updated cover photo!");
+    if (!item || !activeReaderId || lightboxSource === "apple") return;
+    await setActiveStoryCover(item.path);
   });
 
   function closeReader(opts = {}) {
     activeReaderId = null;
+    refreshTextUndoButton();
     if (!opts.fromHistory && readStoryFromUrl()) writeStoryUrl(null, null, "replace");
     $("readerOverlay").classList.add("hidden");
     // Use location.replace inside the iframe so clearing it does not add/replace
     // entries in the browser's joint session history (which would break Forward).
-    try { $("readerFrame").contentWindow.location.replace("about:blank"); } catch (_) { $("readerFrame").src = "about:blank"; }
+    setReaderFrameUrl("about:blank");
   }
 
   function stepReader(delta) {
@@ -1313,8 +1376,9 @@
     if (!btn) return;
     const s = stories.find((x) => x.id === activeReaderId);
     if (!s) return;
+    if (!formatAllowed(s, btn.dataset.fmt)) return;
     activeFormat = btn.dataset.fmt;
-    if (readStoryFromUrl()) writeStoryUrl(s.id, activeFormat, "replace");
+    if (readStoryFromUrl()) writeStoryUrl(s.id, urlFormat(activeFormat), "replace");
     syncReaderChrome(s);
     loadReaderView(s);
     renderPhotosPanel(s);

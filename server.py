@@ -39,6 +39,31 @@ DB_PATH = os.path.join(DATA_DIR, "stories.json")
 PORT = int(os.environ.get("STORY_GALLERY_PORT", "8765"))
 PHOTO_UNDO_STACK = {}  # undo_id -> {story_id, html_path, html_raw, gallery_paths, cover_path, target}
 PHOTO_UNDO_ORDER = []
+TEXT_UNDO_STACK = {}  # undo_id -> {story_id, html_path, html_raw, kind}
+TEXT_UNDO_ORDER = []
+
+
+def push_text_undo(sid, html_path, kind):
+    """Snapshot a story's HTML before a text/section removal so it can be undone."""
+    hp_exp = expand_path(html_path or "")
+    if not hp_exp or not os.path.isfile(hp_exp):
+        return ""
+    undo_id = uuid.uuid4().hex[:12]
+    TEXT_UNDO_STACK[undo_id] = {
+        "story_id": sid,
+        "html_path": hp_exp,
+        "html_raw": pathlib.Path(hp_exp).read_text(encoding="utf-8", errors="ignore"),
+        "kind": kind,
+    }
+    TEXT_UNDO_ORDER.append(undo_id)
+    while len(TEXT_UNDO_ORDER) > 60:
+        TEXT_UNDO_STACK.pop(TEXT_UNDO_ORDER.pop(0), None)
+    return undo_id
+
+
+def drop_text_undo(undo_id):
+    if undo_id and TEXT_UNDO_STACK.pop(undo_id, None) is not None and undo_id in TEXT_UNDO_ORDER:
+        TEXT_UNDO_ORDER.remove(undo_id)
 
 sys.path.insert(0, BASE_DIR)
 import sync_story  # noqa: E402
@@ -352,7 +377,7 @@ def render_editable_html(story):
           if (res.ok && data.removed) {{
             blk.remove();
             if (window.parent && window.parent !== window) {{
-              window.parent.postMessage({{ type: "story-updated", story: data.story, message: "Section removed from story." }}, "*");
+              window.parent.postMessage({{ type: "story-updated", story: data.story, message: "Section removed from story.", text_undo_id: data.undo_id || "", text_kind: "section" }}, "*");
             }}
           }} else {{
             btn.disabled = false;
@@ -429,7 +454,7 @@ def render_editable_html(story):
           try {{ if (savedRange) savedRange.deleteContents(); }} catch (_) {{}}
           try {{ window.getSelection().removeAllRanges(); }} catch (_) {{}}
           if (window.parent && window.parent !== window) {{
-            window.parent.postMessage({{ type: "story-updated", story: data.story, message: "Selected text removed from story." }}, "*");
+            window.parent.postMessage({{ type: "story-updated", story: data.story, message: "Selected text removed from story.", text_undo_id: data.undo_id || "", text_kind: "text" }}, "*");
           }}
         }} else if (window.parent && window.parent !== window) {{
           window.parent.postMessage({{ type: "story-toast", message: "Could not match that exact snippet — try selecting a slightly shorter phrase." }}, "*");
@@ -458,6 +483,191 @@ def render_editable_html(story):
         rewritten += inject
     return rewritten.encode("utf-8")
 
+
+
+
+SERIF_READER_CSS = """
+<style id="sg-serif-reader-style">
+  /* Free-flowing serif editorial layout */
+  html { background: #faf9f6 !important; }
+  body {
+    background: #faf9f6 !important;
+    color: #2c2c2e !important;
+    max-width: 720px !important;
+    margin: 0 auto !important;
+    padding: 40px 36px 64px !important;
+    font-family: Georgia, "Iowan Old Style", "Palatino Linotype", "Times New Roman", serif !important;
+    font-size: 16.5px !important;
+    line-height: 1.84 !important;
+  }
+  h1 {
+    text-align: center !important;
+    font-family: Georgia, "Iowan Old Style", "Palatino Linotype", "Times New Roman", serif !important;
+    font-size: 28px !important;
+    font-weight: 600 !important;
+    color: #1d1d1f !important;
+    border-bottom: none !important;
+    padding-bottom: 0 !important;
+    margin: 0 0 6px 0 !important;
+    letter-spacing: 0.01em;
+  }
+  h2.story-subtitle {
+    text-align: center !important;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif !important;
+    font-size: 15px !important;
+    font-weight: 500 !important;
+    color: #6e6b64 !important;
+    margin: 4px 0 14px 0 !important;
+  }
+  .meta {
+    text-align: center !important;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif !important;
+    font-size: 13px !important;
+    color: #7c7a74 !important;
+  }
+  /* Subtle short decorative rule below the header */
+  body > h1:first-of-type::after,
+  body > .story-subtitle::after {
+    content: none;
+  }
+  body > h2.story-subtitle::after {
+    content: "";
+    display: block;
+    width: 56px;
+    height: 1px;
+    margin: 16px auto 30px;
+    background: #cfcabe;
+  }
+  body > h1:first-of-type:not(:has(+ h2.story-subtitle))::after {
+    content: "";
+    display: block;
+    width: 56px;
+    height: 1px;
+    margin: 16px auto 30px;
+    background: #cfcabe;
+  }
+
+  /* Flatten boxed post cards into one continuous page */
+  .post {
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  .post + .post { margin-top: 8px !important; }
+
+  /* Quiet centered part dividers */
+  .post-header {
+    display: flex !important;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    text-align: center !important;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif !important;
+    font-size: 12px !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: #8c887e !important;
+    border-bottom: none !important;
+    padding: 0 !important;
+    margin: 40px 0 24px 0 !important;
+  }
+  .post-header::before, .post-header::after {
+    content: "";
+    flex: 1 1 0;
+    max-width: 120px;
+    height: 1px;
+    background: #ddd8cc;
+  }
+  .post:first-of-type .post-header { margin-top: 6px !important; }
+
+  /* Prose */
+  .post-content p, body p {
+    margin: 0 0 18px 0 !important;
+  }
+
+  /* English: justified body paragraphs with auto-hyphenation (headings, meta,
+     part dividers and the end marker keep their own centering). */
+  html:not([lang="te"]) .post-content p,
+  html:not([lang="te"]) body > p {
+    text-align: justify;
+    hyphens: auto;
+    -webkit-hyphens: auto;
+    text-justify: inter-word;
+  }
+  /* Telugu stays left-aligned (justification leaves wide gaps between words). */
+  html[lang="te"] .post-content p,
+  html[lang="te"] body p {
+    text-align: left;
+    hyphens: manual;
+    -webkit-hyphens: manual;
+  }
+
+  /* Telugu: keep TeluguSerif, generous leading, dialogue left-rule */
+  html[lang="te"] body {
+    font-family: "TeluguSerif", "Kohinoor Telugu", "Telugu MN", Georgia, "Times New Roman", serif !important;
+    font-size: 17.5px !important;
+    line-height: 2.08 !important;
+  }
+  html[lang="te"] h1 {
+    font-family: "TeluguSerif", "Kohinoor Telugu", "Telugu MN", Georgia, serif !important;
+  }
+  html[lang="te"] .post-content p.d {
+    padding-left: 16px !important;
+    border-left: 3px solid #d8d3c6 !important;
+  }
+  html[lang="te"] .post-header { letter-spacing: 0.06em; text-transform: none; font-size: 13px !important; }
+
+  /* Inline photos */
+  img {
+    display: block !important;
+    margin: 26px auto !important;
+    max-width: 100% !important;
+    height: auto !important;
+    border-radius: 12px !important;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12) !important;
+  }
+  .sg-img-wrap { margin: 26px auto !important; }
+  .sg-img-wrap > img { margin: 0 auto !important; }
+  figure { margin: 26px auto !important; text-align: center; }
+
+  /* Disclaimer / footer / end marker */
+  .disclaimer {
+    background: #f3f1ea !important;
+    border: 1px solid #e4e0d5 !important;
+    color: #6e6b64 !important;
+    border-radius: 10px !important;
+    font-size: 13.5px !important;
+  }
+  .story-the-end {
+    text-align: center !important;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.28em !important;
+    font-size: 12px !important;
+    color: #8c887e !important;
+    border-top: 1px solid #ddd8cc !important;
+    margin: 48px auto 10px auto !important;
+    padding-top: 20px !important;
+  }
+  .story-the-end + .meta { color: #9a968c !important; font-size: 12px !important; }
+</style>
+"""
+
+
+def inject_serif_reader_style(html_bytes):
+    """Inject the free-flowing serif stylesheet before </head> for every HTML story (in memory only)."""
+    html = html_bytes.decode("utf-8", errors="ignore")
+    if 'id="sg-serif-reader-style"' in html:
+        return html_bytes
+    if re.search(r"</head>", html, re.I):
+        html = re.sub(r"</head>", lambda m: SERIF_READER_CSS + m.group(0), html, count=1, flags=re.I)
+    else:
+        html = SERIF_READER_CSS + html
+    return html.encode("utf-8")
 
 
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
@@ -1720,6 +1930,8 @@ class GalleryHandler(BaseHTTPRequestHandler):
             for s in db.get("stories", []):
                 if s["id"] == sid:
                     rendered = render_editable_html(s)
+                    if rendered is not None:
+                        rendered = inject_serif_reader_style(rendered)
                     if rendered is None:
                         return self.send_error(HTTPStatus.NOT_FOUND, "HTML file not found")
                     self.send_response(HTTPStatus.OK)
@@ -2000,13 +2212,17 @@ class GalleryHandler(BaseHTTPRequestHandler):
             for s in db.get("stories", []):
                 if s["id"] == sid:
                     removed = False
+                    undo_id = push_text_undo(sid, s.get("html_path"), "section") if s.get("html_path") else ""
                     if s.get("html_path"):
                         removed = remove_block_from_html_file(
                             s["html_path"],
                             block_id=str(body.get("block_id") or ""),
                             block_index=int(body.get("block_index", -1)),
                         )
-                    return self.send_json({"story": serialize_story(s), "removed": bool(removed)})
+                    if not removed:
+                        drop_text_undo(undo_id)
+                        undo_id = ""
+                    return self.send_json({"story": serialize_story(s), "removed": bool(removed), "undo_id": undo_id})
             return self.send_json({"error": "Not found"}, status=404)
 
         m_txt = re.match(r"^/api/stories/([^/]+)/html-text/remove$", path)
@@ -2018,9 +2234,42 @@ class GalleryHandler(BaseHTTPRequestHandler):
             for s in db.get("stories", []):
                 if s["id"] == sid:
                     removed = False
+                    undo_id = ""
                     if s.get("html_path") and selected.strip():
+                        undo_id = push_text_undo(sid, s.get("html_path"), "text")
                         removed = remove_text_from_html_file(s["html_path"], selected)
-                    return self.send_json({"story": serialize_story(s), "removed": bool(removed)})
+                    if not removed:
+                        drop_text_undo(undo_id)
+                        undo_id = ""
+                    return self.send_json({"story": serialize_story(s), "removed": bool(removed), "undo_id": undo_id})
+
+        m_txt_undo = re.match(r"^/api/stories/([^/]+)/html-text/undo$", path)
+        if m_txt_undo:
+            sid = urllib.parse.unquote(m_txt_undo.group(1))
+            body = self.read_json_body()
+            uid = str(body.get("undo_id") or "").strip()
+            db = load_db()
+            for s in db.get("stories", []):
+                if s["id"] == sid:
+                    snap = TEXT_UNDO_STACK.get(uid) if uid else None
+                    if not snap:
+                        # No id (or snapshot already used): fall back to the most recent
+                        # text/section removal snapshot for this story.
+                        for cand in reversed(TEXT_UNDO_ORDER):
+                            if TEXT_UNDO_STACK.get(cand, {}).get("story_id") == sid:
+                                snap = TEXT_UNDO_STACK[cand]
+                                uid = cand
+                                break
+                    if not snap or snap.get("story_id") != sid:
+                        return self.send_json({"error": "Nothing to undo"}, status=404)
+                    drop_text_undo(uid)
+                    hp = snap.get("html_path") or ""
+                    if hp and snap.get("html_raw") is not None:
+                        pathlib.Path(hp).write_text(snap["html_raw"], encoding="utf-8")
+                    s["updated_at"] = int(time.time())
+                    save_db(db)
+                    return self.send_json({"story": serialize_story(s), "restored": True, "kind": snap.get("kind", "text")})
+            return self.send_json({"error": "Not found"}, status=404)
             return self.send_json({"error": "Not found"}, status=404)
 
         m = re.match(r"^/api/stories/([^/]+)/opened$", path)
