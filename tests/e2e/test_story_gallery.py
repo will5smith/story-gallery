@@ -1217,15 +1217,19 @@ def test_homepage_size_pill_sits_with_right_toolbar_controls(page, base_url):
         pill = page.locator("#homeCardSizeGroup").bounding_box()
         left = page.locator(".toolbar-left").bounding_box()
         search = page.locator(".toolbar-right .search-wrap").bounding_box()
+        add_btn = page.locator("#addStoryBtn").bounding_box()
         gap_to_right = search["x"] - (pill["x"] + pill["width"])
         gap_to_left = pill["x"] - (left["x"] + left["width"])
-        # The pill sits directly beside the right-hand controls (toolbar gap is 14px),
-        # not floating in the middle between the title and the search box.
-        assert 0 <= gap_to_right <= 20, (width, gap_to_right)
-        # When the toolbar has spare room the pill is pushed away from the title;
-        # at narrower widths the controls fill the row, so only check it hugs the right group.
+        # The pill stays with the right-hand controls, not floating in the middle
+        # between the title and the search box. At 1280 the section switch needs
+        # the extra row, so the pill may sit above the search box.
         if width >= 1440:
+            assert 0 <= gap_to_right <= 20, (width, gap_to_right)
             assert gap_to_left > gap_to_right, (width, gap_to_left, gap_to_right)
+        else:
+            assert pill["x"] + pill["width"] <= width + 1, (width, pill)
+            assert search["x"] >= 0 and search["x"] + search["width"] <= width + 1, (width, search)
+        assert add_btn["x"] + add_btn["width"] <= width + 1, (width, add_btn)
     assert page.errors == []
 
 
@@ -1464,3 +1468,817 @@ def test_remove_section_and_undo_restores(page, base_url, gallery_server):
     expect(page.frame_locator("#readerFrame").locator("article")).to_have_count(1)
     assert gallery_server.read_story_html(sid) == original
     assert page.errors == []
+
+import time
+
+
+def test_web_photos_endpoints_validation_and_ssrf_guard(base_url):
+    import json as _json
+    import urllib.error
+    import urllib.request
+    from urllib.parse import quote
+
+    def get(path):
+        try:
+            with urllib.request.urlopen(base_url + path, timeout=10) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def post(path, payload):
+        req = urllib.request.Request(base_url + path, data=_json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, _json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, _json.loads(e.read())
+
+    status, body = get("/api/web-photos/sources")
+    assert status == 200
+    assert [s["id"] for s in _json.loads(body)["sources"]] == [
+        "bollywoodhungama", "ragalahari", "idlebrain", "gethucinema"]
+
+    for bad in ["file:///etc/passwd", "http://127.0.0.1:8765/api/stories", "http://localhost/",
+                "http://192.168.0.1/a.jpg", "http://10.0.0.1/a.jpg", "http://169.254.169.254/latest",
+                "ftp://example.com/a.jpg", ""]:
+        status, _ = get("/api/web-photos/proxy?url=" + quote(bad, safe=""))
+        assert status in (403, 502), (bad, status)
+
+    status, data = post("/api/web-photos/search", {"query": "  "})
+    assert status == 400 and "error" in data
+    status, data = post("/api/web-photos/import", {"album": "", "urls": ["https://example.com/a.jpg"], "dry_run": True})
+    assert status == 400
+    status, data = post("/api/web-photos/import", {"album": "Kavya", "urls": [], "dry_run": True})
+    assert status == 400
+    # Unsafe URLs are skipped with a clear reason; dry_run never touches Apple Photos.
+    status, data = post("/api/web-photos/import", {
+        "album": "Kavya", "dry_run": True,
+        "urls": ["http://127.0.0.1/a.jpg", "file:///etc/hosts"],
+    })
+    assert status == 200
+    assert data["imported"] == 0 and data["downloaded"] == 0
+    assert [f["error"] for f in data["failed"]] == ["URL is not allowed", "URL is not allowed"]
+
+
+# --- Find Web tab ------------------------------------------------------------
+
+WEB_PIXEL_PNG = None
+
+
+def _web_png():
+    import base64
+    return base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhAOn"
+        "qgAAAABJRU5ErkJggg=="
+    )
+
+
+def mock_find_web(page, photos, sources, search_calls, import_calls, import_response=None, albums_after=None):
+    import json as _json
+
+    def search_route(route):
+        body = route.request.post_data_json or {}
+        search_calls.append(body)
+        route.fulfill(status=200, content_type="application/json",
+                      body=_json.dumps({"query": body.get("query"), "photos": photos, "count": len(photos),
+                                        "sources": sources}))
+
+    def proxy_route(route):
+        route.fulfill(status=200, content_type="image/png", body=_web_png())
+
+    def import_route(route):
+        body = route.request.post_data_json or {}
+        import_calls.append(body)
+        resp = import_response or {"ok": True, "album": body.get("album"), "requested": len(body.get("urls") or []),
+                                   "downloaded": len(body.get("urls") or []), "imported": len(body.get("urls") or []),
+                                   "failed": [], "dry_run": False}
+        route.fulfill(status=200, content_type="application/json", body=_json.dumps(resp))
+
+    page.route("**/api/web-photos/search", search_route)
+    page.route("**/api/web-photos/proxy**", proxy_route)
+    page.route("**/api/web-photos/import", import_route)
+
+
+def _web_fixture_photos():
+    srcs = [("bollywoodhungama", "Bollywood Hungama", "BH"), ("ragalahari", "Ragalahari", "RL"),
+            ("idlebrain", "Idlebrain", "IB"), ("gethucinema", "Gethu Cinema", "GC")]
+    photos = []
+    for i in range(8):
+        sid, label, short = srcs[i % 4]
+        url = f"https://example.com/{sid}/photo-{i + 1}.jpg"
+        photos.append({"url": url, "source": sid, "source_label": label, "source_short": short,
+                       "page": "", "title": f"Photo {i + 1}", "width": 800, "height": 1200, "bytes": 200000,
+                       "kind": "jpg", "proxy_url": "/api/web-photos/proxy?url=" + url})
+    return photos
+
+
+WEB_FIXTURE_SOURCES = {
+    "bollywoodhungama": {"status": "ok", "count": 2, "found": 20, "message": "Celebrity page: Kavya", "label": "Bollywood Hungama"},
+    "ragalahari": {"status": "ok", "count": 2, "found": 10, "message": "Profile: Kavya", "label": "Ragalahari"},
+    "idlebrain": {"status": "empty", "count": 0, "found": 0, "message": "No Idlebrain gallery pages mention Kavya", "label": "Idlebrain"},
+    "gethucinema": {"status": "blocked", "count": 0, "found": 0, "message": "HTTP 403", "label": "Gethu Cinema"},
+}
+
+
+# --- Homepage sections: Stories | Actresses | Photos ---------------------------
+
+def _home_widths(page, selector):
+    return page.locator(selector).first.bounding_box()["width"]
+
+
+def test_story_panel_has_only_two_tabs_and_homepage_has_three_sections(page, base_url):
+    open_home(page, base_url)
+    labels = [t.strip() for t in page.locator("#sectionSwitch .seg-btn").all_text_contents()]
+    assert labels == ["Stories", "Actresses", "Photos"], labels
+    expect(page.locator("#sectionStoriesBtn")).to_have_class(re.compile(r"\bactive\b"))
+    expect(page.locator("#galleryWrap")).to_be_visible()
+    expect(page.locator(CARDS)).to_have_count(len(ACTIVE_ACTRESSES))
+    page.set_viewport_size({"width": 1280, "height": 800})
+    add_btn = page.locator("#addStoryBtn")
+    expect(add_btn).to_be_visible()
+    add_box = add_btn.bounding_box()
+    assert add_box and add_box["x"] + add_box["width"] <= 1280 + 1, add_box
+
+    open_story(page, "fx-kavya")
+    page.locator("#readerPhotosPanelBtn").click()
+    expect(page.locator("#photosPanel")).to_be_visible()
+    tabs = page.locator("#photosPanelTabs .seg-btn")
+    assert [t.strip().split(" (")[0] for t in tabs.all_text_contents()] == ["Story Photos", "Apple Photos"]
+    expect(page.locator("#panelTabWeb")).to_have_count(0)
+    expect(page.locator("#panelWebPane")).to_have_count(0)
+    expect(page.locator("#readerOverlay #panelWebFetchBtn")).to_have_count(0)
+    assert not page.errors, page.errors
+
+
+def test_homepage_section_switch_stays_reachable_on_mobile(page, base_url):
+    page.set_viewport_size({"width": 390, "height": 844})
+    open_home(page, base_url)
+    switch = page.locator("#sectionSwitch")
+    expect(switch).to_be_visible()
+    box = switch.bounding_box()
+    assert box and box["width"] > 80 and box["height"] > 16, box
+    page.locator("#sectionActressesBtn").click()
+    expect(page.locator("#actressesWrap")).to_be_visible()
+    expect(page).to_have_url(re.compile(r"#section=actresses$"))
+    page.locator("#sectionPhotosBtn").click()
+    expect(page.locator("#photosWrap")).to_be_visible()
+    expect(page).to_have_url(re.compile(r"#section=photos"))
+    page.locator("#sectionStoriesBtn").click()
+    expect(page.locator("#galleryWrap")).to_be_visible()
+    add_btn = page.locator("#addStoryBtn")
+    expect(add_btn).to_be_visible()
+    add_box = add_btn.bounding_box()
+    assert add_box and add_box["x"] + add_box["width"] <= 390 + 1, add_box
+
+
+def test_actresses_section_groups_filters_and_jumps_to_find_web(page, base_url):
+    album_calls = []
+    mock_apple_photos(page, ["Kavya", "Ananya"], 3, album_calls)
+    open_home(page, base_url)
+    story_name_style = "el => { const s = getComputedStyle(el); return [s.fontFamily, s.fontSize, s.fontWeight, s.color, s.textAlign]; }"
+    expected_font = page.locator("#photoGrid .card-hover-story-name").first.evaluate(story_name_style)
+    page.locator("#sectionActressesBtn").click()
+    expect(page.locator("#actressesWrap")).to_be_visible()
+    expect(page.locator("#galleryWrap")).to_be_hidden()
+    cards = page.locator("#actressGrid .actress-card")
+    expect(cards).to_have_count(len(ACTIVE_ACTRESSES))
+    names = cards.evaluate_all("els => els.map(e => e.dataset.actress)")
+    assert names == sorted(ACTIVE_ACTRESSES), names
+    assert "Tara" not in names  # backlog stories are not grouped
+    expect(page.locator("#actressGrid .actress-card", has_text="Kavya")).to_contain_text("1 story")
+
+    # Actress cards mirror story cards: photo only at rest, details only on hover.
+    kavya = page.locator('#actressGrid .actress-card[data-actress="Kavya"]')
+    page.mouse.move(0, 0)
+    expect(kavya.locator(".actress-card-info")).to_have_count(0)
+    expect(kavya.locator(".actress-card-badge")).to_have_count(0)
+    assert kavya.locator(":scope > *").count() == 2  # photo frame plus the name below
+    assert not kavya.get_attribute("title")
+    layer = kavya.locator(".card-hover-layer")
+    below_name = kavya.locator(".card-hover-story-name")
+    assert float(layer.evaluate("el => getComputedStyle(el).opacity")) == 0
+    expect(below_name).to_have_css("opacity", "0")
+    kavya.hover()
+    expect(layer).to_have_css("opacity", "1")
+    expect(below_name).to_have_css("opacity", "1")
+    name = kavya.locator(".actress-hover-name")
+    story_count = kavya.locator(".actress-story-count")
+    photo_count = kavya.locator(".actress-photo-count")
+    expect(name).to_be_visible()
+    expect(name).to_have_text("Kavya")
+    expect(below_name).to_be_visible()
+    expect(below_name).to_have_text("Kavya")
+    expect(story_count).to_be_visible()
+    expect(story_count).to_have_text("1 story")
+    expect(photo_count).to_be_visible()
+    expect(photo_count).to_have_text(re.compile(r"^\d+ photos?$"))
+    frame = kavya.locator(".photo-media").bounding_box()
+    nb, sb, pb = name.bounding_box(), story_count.bounding_box(), photo_count.bounding_box()
+    below_box = below_name.bounding_box()
+    mid_x = frame["x"] + frame["width"] / 2
+    mid_y = frame["y"] + frame["height"] / 2
+    # Name bottom-left, story count bottom-right, photo count top-left.
+    assert nb["x"] < mid_x and nb["y"] > mid_y, (nb, frame)
+    assert sb["x"] >= mid_x and sb["y"] > mid_y, (sb, frame)
+    assert pb["x"] < mid_x and pb["y"] < mid_y, (pb, frame)
+    assert nb["x"] + nb["width"] <= sb["x"] + 1
+    # Actress name below the card uses the same font as story names.
+    assert below_box["y"] >= frame["y"] + frame["height"] - 1
+    assert below_name.evaluate(story_name_style) == expected_font
+    # Same badge look as the story cards' photo count pill.
+    badge_style = "el => { const s = getComputedStyle(el); return [s.borderRadius, s.color, s.fontSize, s.fontWeight]; }"
+    story_badge = page.locator("#photoGrid .card-photo-count").first
+    assert photo_count.evaluate(badge_style) == story_badge.evaluate(badge_style)
+    page.mouse.move(0, 0)
+    expect(layer).to_have_css("opacity", "0")
+    expect(page).to_have_url(re.compile(r"#section=actresses$"))
+
+    # Sorting options for actresses.
+    opts = page.locator("#sortSelect option").all_text_contents()
+    assert opts == ["Actress A–Z", "Actress Z–A", "Most Stories", "Most Photos"], opts
+    page.locator("#sortSelect").select_option("za")
+    assert cards.evaluate_all("els => els.map(e => e.dataset.actress)") == sorted(ACTIVE_ACTRESSES, reverse=True)
+
+    # Actress cards follow the homepage S / M / L / XL pill.
+    page.locator('#homeCardSizeGroup .size-pill-btn[data-size="1"]').click()
+    small = _home_widths(page, "#actressGrid .actress-card")
+    page.locator('#homeCardSizeGroup .size-pill-btn[data-size="4"]').click()
+    big = _home_widths(page, "#actressGrid .actress-card")
+    assert big > small * 1.5, (small, big)
+    page.locator('#homeCardSizeGroup .size-pill-btn[data-size="3"]').click()
+
+    # Open one actress -> only her stories.
+    page.locator("#sortSelect").select_option("az")
+    page.locator('#actressGrid .actress-card[data-actress="Kavya"]').click()
+    expect(page.locator("#actressDetailBar")).to_be_visible()
+    expect(page.locator("#actressGrid")).to_be_hidden()
+    expect(page.locator("#actressStoryGrid .photo-card")).to_have_count(1)
+    assert page.locator("#actressStoryGrid .photo-card").first.get_attribute("data-id") == "fx-kavya"
+    expect(page.locator("#actressDetailTitle")).to_have_text("Kavya")
+
+    # Browser Back returns to all actresses.
+    page.go_back()
+    expect(page.locator("#actressGrid .actress-card")).to_have_count(len(ACTIVE_ACTRESSES))
+    expect(page.locator("#actressDetailBar")).to_be_hidden()
+    page.go_forward()
+    expect(page.locator("#actressDetailTitle")).to_have_text("Kavya")
+
+    # Opening a story from the filtered view and going back keeps the actress view.
+    page.locator("#actressStoryGrid .photo-card").first.click()
+    expect(page.locator("#readerOverlay")).to_be_visible()
+    page.go_back()
+    expect(page.locator("#readerOverlay")).to_be_hidden()
+    expect(page.locator("#actressDetailTitle")).to_have_text("Kavya")
+
+    # Find Web Photos jumps to Photos -> Find Web pre-filled with her name.
+    page.locator("#actressFindWebBtn").click()
+    expect(page.locator("#photosWrap")).to_be_visible()
+    expect(page.locator("#photosFindWebPane")).to_be_visible()
+    expect(page.locator("#sectionPhotosBtn")).to_have_class(re.compile(r"\bactive\b"))
+    expect(page.locator("#panelWebQuery")).to_have_value("Kavya")
+    expect(page.locator("#panelWebAlbum")).to_have_value("Kavya")
+    expect(page.locator("#photosWebActressPick")).to_have_value("Kavya")
+    expect(page).to_have_url(re.compile(r"#section=photos"))
+
+    # Back returns to Kavya's stories.
+    page.go_back()
+    expect(page.locator("#actressDetailTitle")).to_have_text("Kavya")
+    page.locator("#actressBackBtn").click()
+    expect(page.locator("#actressGrid .actress-card")).to_have_count(len(ACTIVE_ACTRESSES))
+
+    # Stories section restores the story sort options.
+    page.locator("#sectionStoriesBtn").click()
+    expect(page.locator("#galleryWrap")).to_be_visible()
+    expect(page.locator(CARDS)).to_have_count(len(ACTIVE_ACTRESSES))
+    assert "Randomize" in page.locator("#sortSelect option").all_text_contents()
+    assert not page.errors, page.errors
+
+
+def open_photos_find_web(page):
+    page.locator("#sectionPhotosBtn").click()
+    expect(page.locator("#photosWrap")).to_be_visible()
+    page.locator("#photosTabWeb").click()
+    expect(page.locator("#photosFindWebPane")).to_be_visible()
+
+
+def test_photos_find_web_search_select_and_grid_size(page, base_url):
+    search_calls, import_calls, album_calls = [], [], []
+    mock_apple_photos(page, ["Kavya", "Kavya Album"], 4, album_calls)
+    mock_find_web(page, _web_fixture_photos(), WEB_FIXTURE_SOURCES, search_calls, import_calls)
+
+    open_home(page, base_url)
+    open_photos_find_web(page)
+    expect(page.locator("#panelWebQuery")).to_have_value("")
+    checks = page.locator("#panelWebSources input[data-web-source]")
+    expect(checks).to_have_count(4)
+    assert all(checks.evaluate_all("els => els.map(e => e.checked)"))
+    pick_opts = page.locator("#photosWebActressPick option").all_text_contents()
+    assert "Kavya" in pick_opts and "Ananya" in pick_opts, pick_opts
+    page.locator("#photosWebActressPick").select_option("Kavya")
+    expect(page.locator("#panelWebQuery")).to_have_value("Kavya")
+    expect(page.locator("#panelWebAlbum")).to_have_value("Kavya")
+    expect(page.locator("#panelWebAlbum")).to_have_attribute("list", "photosAlbumDatalist")
+
+    page.locator('#panelWebSources input[data-web-source="gethucinema"]').uncheck()
+    page.locator("#panelWebFetchBtn").click()
+    expect(page.locator("#panelWebGrid .web-panel-card")).to_have_count(8)
+    assert search_calls[0]["query"] == "Kavya"
+    assert search_calls[0]["sources"] == ["bollywoodhungama", "ragalahari", "idlebrain"]
+    badge_text = page.locator("#panelWebBadges .web-src-badge").all_text_contents()
+    assert "Bollywood Hungama: 2" in badge_text
+    assert "Idlebrain: 0" in badge_text
+    assert any(t.startswith("Gethu Cinema: blocked") for t in badge_text)
+    assert page.locator("#panelWebGrid .web-src-tag").all_text_contents()[:4] == ["BH", "RL", "IB", "GC"]
+    assert page.locator("#panelWebGrid .web-panel-card img").first.get_attribute("src").startswith("/api/web-photos/proxy?url=")
+
+    cards = page.locator("#panelWebGrid .web-panel-card")
+    cards.nth(0).click()
+    cards.nth(3).click()
+    expect(page.locator("#panelWebSelectedCount")).to_have_text("2 selected")
+    page.locator("#panelWebSelectAllBtn").click()
+    expect(page.locator("#panelWebSelectedCount")).to_have_text("8 selected")
+    page.locator("#panelWebClearBtn").click()
+    expect(page.locator("#panelWebImportBtn")).to_be_disabled()
+
+    # Grid follows the homepage S / M / L / XL pill.
+    cols = {}
+    for size in ("1", "2", "3", "4"):
+        page.locator(f'#homeCardSizeGroup .size-pill-btn[data-size="{size}"]').click()
+        cols[size] = grid_cols(page, "#panelWebGrid")
+    assert cols["1"] > cols["2"] > cols["4"], cols
+    page.locator('#homeCardSizeGroup .size-pill-btn[data-size="3"]').click()
+
+    cards.nth(1).hover()
+    cards.nth(1).locator(".web-preview-btn").click()
+    expect(page.locator("#lightboxOverlay")).to_be_visible()
+    expect(page.locator("#lightboxSetCover")).to_be_hidden()
+    page.locator("#lightboxClose").click()
+    assert not page.errors, page.errors
+
+
+def test_photos_find_web_import_selected_goes_to_apple_photos_album_not_story(page, base_url, gallery_server):
+    import json as _json
+    search_calls, import_calls, album_calls = [], [], []
+    mock_apple_photos(page, ["Kavya"], 4, album_calls)
+    mock_find_web(page, _web_fixture_photos(), WEB_FIXTURE_SOURCES, search_calls, import_calls)
+    with open(gallery_server.data_file, encoding="utf-8") as f:
+        before = _json.load(f)
+
+    open_home(page, base_url)
+    open_photos_find_web(page)
+    page.locator("#panelWebQuery").fill("Kavya")
+    page.locator("#panelWebFetchBtn").click()
+    expect(page.locator("#panelWebGrid .web-panel-card")).to_have_count(8)
+    cards = page.locator("#panelWebGrid .web-panel-card")
+    cards.nth(0).click()
+    cards.nth(2).click()
+    page.locator("#panelWebAlbum").fill("Kavya Web")
+    page.locator("#panelWebImportBtn").click()
+    expect(page.locator("#panelWebResult")).to_contain_text("Imported 2 photos into Apple Photos album “Kavya Web”")
+    assert len(import_calls) == 1
+    assert import_calls[0]["album"] == "Kavya Web"
+    assert import_calls[0]["urls"] == ["https://example.com/bollywoodhungama/photo-1.jpg",
+                                       "https://example.com/idlebrain/photo-3.jpg"]
+    expect(page.locator("#panelWebSelectedCount")).to_have_text("0 selected")
+
+    with open(gallery_server.data_file, encoding="utf-8") as f:
+        after = _json.load(f)
+    def photos(db):
+        return [{k: s.get(k) for k in ("id", "gallery_paths", "cover_path", "html_path", "pdf_path")} for s in db["stories"]]
+    assert photos(before) == photos(after)
+    assert not any("example.com" in _json.dumps(s.get("gallery_paths", [])) for s in after["stories"])
+    assert not page.errors, page.errors
+
+
+def test_photos_find_web_reports_failed_search(page, base_url):
+    album_calls = []
+    mock_apple_photos(page, ["Kavya"], 4, album_calls)
+    page.route("**/api/web-photos/search", lambda route: route.fulfill(
+        status=200, content_type="application/json",
+        body='{"query":"Kavya","photos":[],"count":0,"sources":{"ragalahari":{"status":"empty","count":0,"message":"No match"}}}'))
+    open_home(page, base_url)
+    open_photos_find_web(page)
+    page.locator("#panelWebQuery").fill("Kavya")
+    page.locator("#panelWebFetchBtn").click()
+    expect(page.locator("#panelWebScroll .ap-status")).to_contain_text("No usable photos found")
+    expect(page.locator("#panelWebBadges .web-src-badge")).to_have_text(["Ragalahari: 0"])
+    expect(page.locator("#panelWebFetchBtn")).to_be_enabled()
+
+    page.route("**/api/web-photos/import", lambda route: route.fulfill(
+        status=500, content_type="application/json", body='{"error":"Photos is not responding"}'))
+    assert not page.errors, page.errors
+
+
+def _dl_fixture():
+    items = []
+    spec = [("a1.jpg", "", 3000, 500000), ("b2.png", "", 2000, 900000), ("c3.webp", "", 1000, 100000),
+            ("pinterest-images/p1.jpg", "pinterest-images", 4000, 700000),
+            ("pinterest-images/kajal/p2.jpg", "pinterest-images/kajal", 500, 800000)]
+    for rel, folder, mtime, size in spec:
+        items.append({"rel_path": rel, "name": rel.split("/")[-1], "folder": folder, "size": size, "mtime": mtime,
+                      "ext": rel.rsplit(".", 1)[-1], "url": "/api/downloads/file?path=" + rel})
+    folders = [{"id": "all", "label": "All folders", "count": 5}, {"id": "root", "label": "Downloads (root)", "count": 3},
+               {"id": "pinterest-images", "label": "pinterest-images", "count": 2},
+               {"id": "pinterest-images/kajal", "label": "pinterest-images/kajal", "count": 1}]
+    return items, folders
+
+
+def mock_downloads(page, list_calls, import_calls, import_response=None):
+    import json as _json
+    from urllib.parse import parse_qs, urlparse
+    items, folders = _dl_fixture()
+
+    def images_route(route):
+        qs = parse_qs(urlparse(route.request.url).query)
+        folder = (qs.get("folder") or ["all"])[0]
+        sort = (qs.get("sort") or ["newest"])[0]
+        list_calls.append({"folder": folder, "sort": sort})
+        sel = list(items)
+        if folder == "root":
+            sel = [i for i in sel if not i["folder"]]
+        elif folder not in ("all", ""):
+            sel = [i for i in sel if i["folder"] == folder or i["folder"].startswith(folder + "/")]
+        if sort == "newest":
+            sel.sort(key=lambda i: -i["mtime"])
+        elif sort == "oldest":
+            sel.sort(key=lambda i: i["mtime"])
+        elif sort == "name":
+            sel.sort(key=lambda i: i["name"])
+        elif sort == "size":
+            sel.sort(key=lambda i: -i["size"])
+        route.fulfill(status=200, content_type="application/json",
+                      body=_json.dumps({"folder": folder, "sort": sort, "images": sel, "count": len(sel),
+                                        "total": len(items), "folders": folders, "exists": True}))
+
+    def import_route(route):
+        body = route.request.post_data_json or {}
+        import_calls.append(body)
+        paths = body.get("paths") or []
+        resp = import_response or {"ok": True, "album": body.get("album"), "requested": len(paths), "valid": len(paths),
+                                   "imported": len(paths), "failed": [], "move_to_trash": bool(body.get("move_to_trash")),
+                                   "trashed": len(paths) if body.get("move_to_trash") else 0, "dry_run": False}
+        route.fulfill(status=200, content_type="application/json", body=_json.dumps(resp))
+
+    page.route("**/api/downloads/images**", images_route)
+    page.route("**/api/downloads/file**", lambda route: route.fulfill(status=200, content_type="image/png", body=_web_png()))
+    page.route("**/api/downloads/import", import_route)
+    page.route("**/api/apple-photos/albums*", lambda route: route.fulfill(
+        status=200, content_type="application/json", body='{"albums":["Kavya","Ananya"]}'))
+
+
+def test_photos_from_downloads_filter_sort_select_import(page, base_url):
+    list_calls, import_calls = [], []
+    mock_downloads(page, list_calls, import_calls)
+    open_home(page, base_url)
+    page.locator("#sectionPhotosBtn").click()
+    page.locator("#photosTabDownloads").click()
+    expect(page.locator("#photosDownloadsPane")).to_be_visible()
+    expect(page.locator("#photosFindWebPane")).to_be_hidden()
+    expect(page).to_have_url(re.compile(r"#section=photos&tab=downloads"))
+    cards = page.locator("#dlGrid .dl-card")
+    expect(cards).to_have_count(5)
+    assert cards.evaluate_all("els => els.map(e => e.dataset.dl)")[0] == "pinterest-images/p1.jpg"  # newest first
+    folder_opts = page.locator("#dlFolderSelect option").all_text_contents()
+    assert folder_opts[0].startswith("All folders") and folder_opts[1].startswith("Downloads (root)"), folder_opts
+    assert any(o.startswith("pinterest-images/kajal") for o in folder_opts)
+
+    # Move to Trash is unchecked by default.
+    expect(page.locator("#dlMoveToTrash")).not_to_be_checked()
+    expect(page.locator("#dlImportBtn")).to_be_disabled()
+
+    page.locator("#dlFolderSelect").select_option("pinterest-images")
+    expect(cards).to_have_count(2)
+    assert list_calls[-1]["folder"] == "pinterest-images"
+    page.locator("#dlFolderSelect").select_option("all")
+    expect(cards).to_have_count(5)
+
+    page.locator("#dlSortSelect").select_option("name")
+    expect(cards.first).to_have_attribute("data-dl", "a1.jpg")
+    assert list_calls[-1]["sort"] == "name"
+    page.locator("#dlSortSelect").select_option("size")
+    expect(cards.first).to_have_attribute("data-dl", "b2.png")
+    page.locator("#dlRefreshBtn").click()
+    expect(cards).to_have_count(5)
+
+    cards.nth(0).click()
+    cards.nth(2).click()
+    expect(page.locator("#dlSelectedCount")).to_have_text("2 selected")
+    expect(cards.nth(0)).to_have_class(re.compile(r"\bis-selected\b"))
+    cards.nth(0).click()
+    expect(page.locator("#dlSelectedCount")).to_have_text("1 selected")
+    page.locator("#dlSelectAllBtn").click()
+    expect(page.locator("#dlSelectedCount")).to_have_text("5 selected")
+    page.locator("#dlClearBtn").click()
+    expect(page.locator("#dlSelectedCount")).to_have_text("0 selected")
+
+    cols = {}
+    for size in ("1", "4"):
+        page.locator(f'#homeCardSizeGroup .size-pill-btn[data-size="{size}"]').click()
+        cols[size] = grid_cols(page, "#dlGrid")
+    assert cols["1"] > cols["4"], cols
+    page.locator('#homeCardSizeGroup .size-pill-btn[data-size="3"]').click()
+
+    cards.nth(1).click()
+    cards.nth(3).click()
+    page.locator("#dlAlbum").fill("Ananya")
+    page.locator("#dlImportBtn").click()
+    expect(page.locator("#dlResult")).to_contain_text("Imported 2 photos into Apple Photos album “Ananya”")
+    assert len(import_calls) == 1
+    assert import_calls[0]["album"] == "Ananya"
+    assert len(import_calls[0]["paths"]) == 2
+    assert import_calls[0]["move_to_trash"] is False
+    expect(page.locator("#dlSelectedCount")).to_have_text("0 selected")
+
+    # Reload keeps the Photos → From Downloads section from the URL hash.
+    page.reload()
+    expect(page.locator("#photosDownloadsPane")).to_be_visible()
+    assert not page.errors, page.errors
+
+
+def test_downloads_endpoints_scan_traversal_and_dry_run_import(base_url, gallery_server):
+    import json as _json
+    import os
+    import urllib.error
+    import urllib.request
+    from urllib.parse import quote
+
+    home = os.path.join(gallery_server.root, "home")
+    dl = os.path.join(home, "Downloads")
+    os.makedirs(os.path.join(dl, "pinterest-images"), exist_ok=True)
+    png = _web_png()
+    for rel in ["one.png", "two.png", "pinterest-images/three.png", ".hidden.png", "notes.txt"]:
+        with open(os.path.join(dl, rel), "wb") as f:
+            f.write(png if rel.endswith(".png") else b"hello")
+    outside = os.path.join(home, "outside.png")
+    with open(outside, "wb") as f:
+        f.write(png)
+    link = os.path.join(dl, "escape.png")
+    if not os.path.lexists(link):
+        os.symlink(outside, link)
+
+    def get(path):
+        try:
+            with urllib.request.urlopen(base_url + path, timeout=10) as r:
+                return r.status, r.headers.get("Content-Type"), r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers.get("Content-Type"), e.read()
+
+    def post(path, payload):
+        req = urllib.request.Request(base_url + path, data=_json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, _json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, _json.loads(e.read())
+
+    status, _, body = get("/api/downloads/images")
+    assert status == 200
+    data = _json.loads(body)
+    rels = sorted(i["rel_path"] for i in data["images"])
+    assert rels == ["one.png", "pinterest-images/three.png", "two.png"], rels
+    ids = [f["id"] for f in data["folders"]]
+    assert ids[:2] == ["all", "root"] and "pinterest-images" in ids
+    status, _, body = get("/api/downloads/images?folder=root")
+    assert sorted(i["rel_path"] for i in _json.loads(body)["images"]) == ["one.png", "two.png"]
+    status, _, body = get("/api/downloads/images?folder=pinterest-images&sort=name")
+    assert [i["rel_path"] for i in _json.loads(body)["images"]] == ["pinterest-images/three.png"]
+    status, _, _ = get("/api/downloads/images?folder=" + quote("../", safe=""))
+    assert status == 400
+
+    status, ctype, body = get("/api/downloads/file?path=one.png")
+    assert status == 200 and ctype == "image/png" and body == png
+    for bad in ["../outside.png", "../../etc/hosts", "/etc/hosts", "escape.png", ".hidden.png", "notes.txt", "missing.png"]:
+        status, _, _ = get("/api/downloads/file?path=" + quote(bad, safe=""))
+        assert status in (403, 404), (bad, status)
+
+    status, res = post("/api/downloads/import", {"album": "Test Album", "dry_run": True, "move_to_trash": True,
+                                                 "paths": ["one.png", "../outside.png", "escape.png", "notes.txt"]})
+    assert status == 200, res
+    assert res["dry_run"] is True and res["imported"] == 0 and res["would_import"] == 1 and res["trashed"] == 0
+    assert len(res["failed"]) == 3
+    assert os.path.exists(os.path.join(dl, "one.png"))
+    assert not os.path.isdir(os.path.join(home, ".Trash")) or "one.png" not in os.listdir(os.path.join(home, ".Trash"))
+    status, res = post("/api/downloads/import", {"album": "", "paths": ["one.png"], "dry_run": True})
+    assert status == 400
+    status, res = post("/api/downloads/import", {"album": "X", "paths": [], "dry_run": True})
+    assert status == 400
+
+
+# --- From Downloads: Move to Trash (without importing) -------------------------
+
+def test_downloads_move_to_trash_button_confirm_and_removal(page, base_url):
+    import json as _json
+    list_calls, import_calls, trash_calls = [], [], []
+    mock_downloads(page, list_calls, import_calls)
+    trashed = set()
+
+    # Make the listing reflect items already moved to Trash.
+    def images_route(route):
+        from urllib.parse import parse_qs, urlparse
+        items, folders = _dl_fixture()
+        qs = parse_qs(urlparse(route.request.url).query)
+        folder = (qs.get("folder") or ["all"])[0]
+        list_calls.append({"folder": folder})
+        items = [i for i in items if i["rel_path"] not in trashed]
+        sel = items
+        if folder == "root":
+            sel = [i for i in items if not i["folder"]]
+        elif folder not in ("all", ""):
+            sel = [i for i in items if i["folder"] == folder or i["folder"].startswith(folder + "/")]
+        sel = sorted(sel, key=lambda i: -i["mtime"])
+        route.fulfill(status=200, content_type="application/json",
+                      body=_json.dumps({"folder": folder, "sort": "newest", "images": sel, "count": len(sel),
+                                        "total": len(items), "folders": folders, "exists": True}))
+
+    def trash_route(route):
+        body = route.request.post_data_json or {}
+        trash_calls.append(body)
+        paths = body.get("paths") or []
+        trashed.update(paths)
+        route.fulfill(status=200, content_type="application/json",
+                      body=_json.dumps({"ok": True, "dry_run": False, "trashed": len(paths), "failed": [],
+                                        "trashed_paths": paths}))
+
+    page.route("**/api/downloads/images**", images_route)
+    page.route("**/api/downloads/trash", trash_route)
+
+    open_home(page, base_url)
+    page.locator("#sectionPhotosBtn").click()
+    page.locator("#photosTabDownloads").click()
+    cards = page.locator("#dlGrid .dl-card")
+    expect(cards).to_have_count(5)
+    trash_btn = page.locator("#dlTrashBtn")
+    expect(trash_btn).to_be_visible()
+    expect(trash_btn).to_be_disabled()
+    expect(trash_btn).to_have_text("Move to Trash")
+    # Sits beside the import button in the action bar.
+    ib = page.locator("#dlImportBtn").bounding_box()
+    tb = trash_btn.bounding_box()
+    assert tb["x"] >= ib["x"] + ib["width"] - 1 and abs(tb["y"] - ib["y"]) < 12, (ib, tb)
+
+    cards.nth(0).click()
+    cards.nth(1).click()
+    expect(trash_btn).to_be_enabled()
+    expect(trash_btn).to_have_text("Move to Trash (2)")
+
+    # Moves to Trash immediately with no confirmation popup.
+    dialogs = []
+    def on_dialog(d):
+        dialogs.append(d.message)
+        d.dismiss()
+    page.on("dialog", on_dialog)
+    chosen = [cards.nth(0).get_attribute("data-dl"), cards.nth(1).get_attribute("data-dl")]
+    trash_btn.click()
+    expect(page.locator("#dlResult")).to_contain_text("Moved 2 photos to Trash")
+    assert dialogs == [], dialogs
+    assert len(trash_calls) == 1
+    assert sorted(trash_calls[0]["paths"]) == sorted(chosen)
+    assert not trash_calls[0].get("dry_run")
+    expect(cards).to_have_count(3)
+    for rel in chosen:
+        expect(page.locator(f'#dlGrid .dl-card[data-dl="{rel}"]')).to_have_count(0)
+    expect(page.locator("#dlSelectedCount")).to_have_text("0 selected")
+    expect(trash_btn).to_be_disabled()
+    assert import_calls == []  # nothing was imported into Apple Photos
+    assert not page.errors, page.errors
+
+
+def test_downloads_trash_endpoint_validation_and_dry_run(base_url, gallery_server):
+    import json as _json
+    import os
+    import urllib.error
+    import urllib.request
+
+    home = os.path.join(gallery_server.root, "home")
+    dl = os.path.join(home, "Downloads")
+    os.makedirs(dl, exist_ok=True)
+    png = _web_png()
+    for rel in ["trash-a.png", "trash-b.png", ".trash-hidden.png", "trash-notes.txt"]:
+        with open(os.path.join(dl, rel), "wb") as f:
+            f.write(png if rel.endswith(".png") else b"hello")
+    outside = os.path.join(home, "trash-outside.png")
+    with open(outside, "wb") as f:
+        f.write(png)
+    link = os.path.join(dl, "trash-escape.png")
+    if not os.path.lexists(link):
+        os.symlink(outside, link)
+    trash_dir = os.path.join(home, ".Trash")
+    trash_before = sorted(os.listdir(trash_dir)) if os.path.isdir(trash_dir) else []
+
+    def post(payload):
+        req = urllib.request.Request(base_url + "/api/downloads/trash", data=_json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, _json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, _json.loads(e.read())
+
+    status, res = post({"paths": []})
+    assert status == 400
+    status, res = post({})
+    assert status == 400
+    status, res = post({"paths": "trash-a.png"})
+    assert status == 400
+
+    status, res = post({"paths": ["trash-a.png", "../trash-outside.png", "trash-escape.png", ".trash-hidden.png",
+                                  "trash-notes.txt", "trash-missing.png"], "dry_run": True})
+    assert status == 200, res
+    assert res["dry_run"] is True and res["would_trash"] == 1 and res["trashed"] == 0
+    assert sorted(f["path"] for f in res["failed"]) == sorted(
+        ["../trash-outside.png", "trash-escape.png", ".trash-hidden.png", "trash-notes.txt", "trash-missing.png"])
+    # dry_run moved nothing.
+    for p in [os.path.join(dl, "trash-a.png"), os.path.join(dl, ".trash-hidden.png"), os.path.join(dl, "trash-notes.txt"),
+              outside, link]:
+        assert os.path.lexists(p), p
+    trash_after = sorted(os.listdir(trash_dir)) if os.path.isdir(trash_dir) else []
+    assert trash_after == trash_before
+
+
+def test_downloads_inline_size_pill_and_full_size_lightbox(page, base_url):
+    list_calls, import_calls = [], []
+    mock_downloads(page, list_calls, import_calls)
+    open_home(page, base_url)
+    page.locator("#sectionPhotosBtn").click()
+    page.locator("#photosTabDownloads").click()
+    cards = page.locator("#dlGrid .dl-card")
+    expect(cards).to_have_count(5)
+
+    # S / M / L / XL pill right inside the From Downloads control bar.
+    pill = page.locator("#photosDownloadsPane #dlSizeGroup")
+    expect(pill).to_be_visible()
+    expect(pill.locator(".size-pill-btn")).to_have_count(4)
+    widths = {}
+    cols = {}
+    for size in ("1", "2", "3", "4"):
+        pill.locator(f'.size-pill-btn[data-size="{size}"]').click()
+        expect(pill.locator(f'.size-pill-btn[data-size="{size}"]')).to_have_attribute("aria-pressed", "true")
+        # Stays in sync with the toolbar sizer.
+        expect(page.locator(f'#homeCardSizeGroup .size-pill-btn[data-size="{size}"]')).to_have_attribute("aria-pressed", "true")
+        page.wait_for_timeout(100)
+        widths[size] = cards.first.bounding_box()["width"]
+        cols[size] = grid_cols(page, "#dlGrid")
+    assert widths["1"] < widths["2"] < widths["3"] < widths["4"], widths
+    assert cols["1"] > cols["4"], cols
+    pill.locator('.size-pill-btn[data-size="3"]').click()
+
+    # Full-size preview via the visible "Full size" button.
+    order = cards.evaluate_all("els => els.map(e => e.dataset.dl)")
+    cards.nth(1).hover()
+    btn = cards.nth(1).locator(".dl-preview-btn")
+    expect(btn).to_be_visible()
+    btn.click()
+    lb = page.locator("#lightboxOverlay")
+    expect(lb).to_be_visible()
+    expect(page.locator("#lightboxCounter")).to_have_text("2 / 5")
+    expect(page.locator("#lightboxSetCover")).to_be_hidden()
+    expect(page.locator("#lightboxRemovePhoto")).to_be_hidden()
+    cap = page.locator("#lightboxCaption")
+    expect(cap).to_be_visible()
+    expect(cap).to_contain_text(order[1].split("/")[-1])
+    expect(cap).to_contain_text("KB")
+    # Opening the preview did not change selection.
+    expect(page.locator("#dlSelectedCount")).to_have_text("0 selected")
+
+    # Arrow buttons and keyboard navigation through the visible photos.
+    page.locator("#lightboxNext").click()
+    expect(page.locator("#lightboxCounter")).to_have_text("3 / 5")
+    expect(cap).to_contain_text(order[2].split("/")[-1])
+    page.keyboard.press("ArrowRight")
+    expect(page.locator("#lightboxCounter")).to_have_text("4 / 5")
+    page.keyboard.press("ArrowLeft")
+    page.locator("#lightboxPrev").click()
+    expect(page.locator("#lightboxCounter")).to_have_text("2 / 5")
+
+    # Select / Selected toggle inside the lightbox marks the photo without closing.
+    sel_btn = page.locator("#lightboxDlSelect")
+    expect(sel_btn).to_be_visible()
+    expect(sel_btn).to_contain_text("Select")
+    sel_btn.click()
+    expect(sel_btn).to_have_text("☑ Selected")
+    expect(sel_btn).to_have_attribute("aria-pressed", "true")
+    expect(lb).to_be_visible()
+    page.keyboard.press("ArrowRight")
+    expect(sel_btn).to_have_text("☐ Select")
+    sel_btn.click()
+    expect(sel_btn).to_have_text("☑ Selected")
+
+    # Escape closes only the lightbox and stays in From Downloads.
+    page.keyboard.press("Escape")
+    expect(lb).to_be_hidden()
+    expect(page.locator("#photosDownloadsPane")).to_be_visible()
+    expect(page.locator("#dlSelectedCount")).to_have_text("2 selected")
+    expect(page.locator(f'#dlGrid .dl-card[data-dl="{order[1]}"]')).to_have_class(re.compile(r"\bis-selected\b"))
+    expect(page.locator(f'#dlGrid .dl-card[data-dl="{order[2]}"]')).to_have_class(re.compile(r"\bis-selected\b"))
+    expect(page.locator("#dlTrashBtn")).to_have_text("Move to Trash (2)")
+
+    # Double-click opens the full-size preview without changing selection.
+    page.locator(f'#dlGrid .dl-card[data-dl="{order[4]}"] .dl-thumb img').dblclick()
+    expect(lb).to_be_visible()
+    expect(page.locator("#lightboxCounter")).to_have_text("5 / 5")
+    page.locator("#lightboxClose").click()
+    expect(lb).to_be_hidden()
+    expect(page.locator("#dlSelectedCount")).to_have_text("2 selected")
+    assert not page.errors, page.errors

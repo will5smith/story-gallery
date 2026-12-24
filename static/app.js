@@ -188,7 +188,7 @@
     if (!HOME_SIZE_PX[v]) v = 3;
     document.documentElement.style.setProperty("--tile-size", HOME_SIZE_PX[v] + "px");
     document.documentElement.dataset.homeCardSize = String(v);
-    $("homeCardSizeGroup").querySelectorAll(".size-pill-btn").forEach((b) => {
+    document.querySelectorAll("#homeCardSizeGroup .size-pill-btn, #dlSizeGroup .size-pill-btn").forEach((b) => {
       const on = b.dataset.size === String(v);
       b.classList.toggle("active", on);
       b.setAttribute("aria-pressed", on ? "true" : "false");
@@ -220,11 +220,16 @@
   });
 
   $("sidebarToggle").addEventListener("click", () => $("sidebar").classList.toggle("open"));
-  $("searchInput").addEventListener("input", (e) => { searchQuery = e.target.value.trim().toLowerCase(); renderGrid(); });
+  $("searchInput").addEventListener("input", (e) => { searchQuery = e.target.value.trim().toLowerCase(); if (homeSection === "photos" && photosTab === "downloads") renderDownloadsGrid(); else renderHome(); });
   $("sortSelect").addEventListener("change", (e) => {
+    if (homeSection === "actresses" && !actressDetail) {
+      actressSort = e.target.value;
+      renderActressesSection();
+      return;
+    }
     sortBy = e.target.value;
     if (sortBy === "random") reshuffleStories();
-    renderGrid();
+    renderHome();
   });
 
   if ($("shuffleBtn")) {
@@ -232,7 +237,7 @@
       sortBy = "random";
       $("sortSelect").value = "random";
       reshuffleStories();
-      renderGrid();
+      renderHome();
     });
   }
 
@@ -280,7 +285,7 @@
       const res = await api("/api/sync-library", { method: "POST" });
       stories = res.stories || stories;
       renderSidebar();
-      renderGrid();
+      renderHome();
       populateDatalists();
       showToast(res.added_count ? `Imported ${res.added_count} new ${res.added_count === 1 ? "story" : "stories"} from ~/StoryLibrary` : "Library is already up to date.");
     } catch (err) {
@@ -294,8 +299,10 @@
     const data = await api("/api/stories");
     stories = data.stories || [];
     renderSidebar();
-    renderGrid();
+    renderHome();
     populateDatalists();
+    refreshPhotosPickers();
+    applySectionFromUrl();
     await syncReaderFromUrl();
   }
 
@@ -344,6 +351,7 @@
     const target = readStoryFromUrl();
     if (!target) {
       if (activeReaderId) closeReader({ fromHistory: true });
+      else applySectionFromUrl();
       return;
     }
     const s = stories.find((x) => x.id === target.id);
@@ -417,7 +425,8 @@
         filter = { type: btn.dataset.filterType, value: btn.dataset.filterValue };
         $("sidebar").classList.remove("open");
         renderSidebar();
-        renderGrid();
+        if (homeSection !== "stories") setHomeSection("stories", { history: "push" });
+        else renderHome();
       };
     });
   }
@@ -598,7 +607,7 @@
     if (idx >= 0) stories[idx] = updated;
     else stories.unshift(updated);
     renderSidebar();
-    renderGrid();
+    renderHome();
     populateDatalists();
     if (activeReaderId === updated.id) {
       syncReaderChrome(updated);
@@ -905,7 +914,7 @@
   }
 
   async function setPhotosPanelTab(tab) {
-    panelTab = tab === "story" ? "story" : "apple";
+    panelTab = ["story", "apple"].includes(tab) ? tab : "story";
     const s = stories.find((x) => x.id === activeReaderId);
     renderPhotosPanel(s);
     if (panelTab === "apple") await preparePanelApplePhotos(s);
@@ -942,6 +951,8 @@
 
   async function preparePanelApplePhotos(s) {
     if (!s) return;
+    // The Find Web import shortcut opens a specific album itself; skip auto-matching meanwhile.
+    if (apForcedAlbum) return;
     if (panelStoryId === s.id && (apAlbums.length || $("panelApAlbumSelect").options.length)) return;
     panelStoryId = s.id;
     apCurrentItems = [];
@@ -1306,9 +1317,11 @@
     if (!items.length) return;
     lightboxSource = source;
     // Apple Photos album images aren't story photos yet: hide story-only actions.
-    const storyOnly = source !== "apple";
+    const storyOnly = source !== "apple" && source !== "downloads";
     $("lightboxSetCover").classList.toggle("hidden", !storyOnly);
     $("lightboxRemovePhoto").classList.toggle("hidden", !storyOnly);
+    $("lightboxDlSelect").classList.toggle("hidden", source !== "downloads");
+    $("lightboxCaption").classList.toggle("hidden", source !== "downloads");
     lightboxItems = items;
     lightboxIndex = idx;
     $("lightboxOverlay").classList.remove("hidden");
@@ -1320,6 +1333,7 @@
     if (!item) return;
     $("lightboxImg").src = item.url;
     $("lightboxCounter").textContent = `${lightboxIndex + 1} / ${lightboxItems.length}`;
+    if (lightboxSource === "downloads") syncDownloadsLightbox(item);
     const coverBtn = $("lightboxSetCover");
     if (lightboxSource !== "apple") {
       const s = stories.find((x) => x.id === activeReaderId);
@@ -1336,6 +1350,51 @@
   }
 
   $("lightboxClose").addEventListener("click", closeLightbox);
+
+  // --- Downloads full-size preview ---------------------------------------------
+  function syncDownloadsLightbox(item) {
+    const im = dlImages.find((x) => x.rel_path === item.path);
+    const sel = dlSelected.has(item.path);
+    const btn = $("lightboxDlSelect");
+    btn.textContent = sel ? "☑ Selected" : "☐ Select";
+    btn.setAttribute("aria-pressed", sel ? "true" : "false");
+    btn.classList.toggle("is-selected", sel);
+    const parts = [];
+    if (im) {
+      parts.push(im.rel_path);
+      parts.push(fmtBytes(im.size));
+    } else {
+      parts.push(item.path || "");
+    }
+    const img = $("lightboxImg");
+    if (img.naturalWidth && img.naturalHeight && img.getAttribute("src") === item.url) {
+      parts.push(img.naturalWidth + "×" + img.naturalHeight);
+    }
+    $("lightboxCaption").textContent = parts.filter(Boolean).join("  ·  ");
+  }
+  $("lightboxImg").addEventListener("load", () => {
+    if (lightboxSource === "downloads" && !$("lightboxOverlay").classList.contains("hidden")) {
+      const item = lightboxItems[lightboxIndex];
+      if (item) syncDownloadsLightbox(item);
+    }
+  });
+  $("lightboxDlSelect").addEventListener("click", () => {
+    if (lightboxSource !== "downloads") return;
+    const item = lightboxItems[lightboxIndex];
+    if (!item) return;
+    if (dlSelected.has(item.path)) dlSelected.delete(item.path);
+    else dlSelected.add(item.path);
+    syncDownloadsLightbox(item);
+    renderDownloadsGrid();
+  });
+  if ($("dlSizeGroup")) {
+    $("dlSizeGroup").addEventListener("click", (e) => {
+      const btn = e.target.closest(".size-pill-btn");
+      if (!btn) return;
+      const v = applyHomeCardSize(btn.dataset.size);
+      try { localStorage.setItem(HOME_SIZE_KEY, String(v)); } catch (_) {}
+    });
+  }
   $("lightboxPrev").addEventListener("click", () => {
     lightboxIndex = (lightboxIndex - 1 + lightboxItems.length) % lightboxItems.length;
     syncLightbox();
@@ -1354,6 +1413,8 @@
     activeReaderId = null;
     refreshTextUndoButton();
     if (!opts.fromHistory && readStoryFromUrl()) writeStoryUrl(null, null, "replace");
+    else if (opts.fromHistory && !readStoryFromUrl()) applySectionFromUrl();
+    if (!readStoryFromUrl() && !location.hash && sectionHash()) writeSectionUrl("replace");
     $("readerOverlay").classList.add("hidden");
     // Use location.replace inside the iframe so clearing it does not add/replace
     // entries in the browser's joint session history (which would break Forward).
@@ -1675,7 +1736,7 @@
     if (activeReaderId === id) closeReader();
     closeEditor();
     renderSidebar();
-    renderGrid();
+    renderHome();
     populateDatalists();
     showToast("Story removed from gallery.");
   });
@@ -1712,6 +1773,793 @@
     applyPanelPhotoSize(btn.dataset.size);
     try { localStorage.setItem(PANEL_SIZE_KEY, String(btn.dataset.size)); } catch (_) {}
   });
+
+
+  // --- Find Web tab ------------------------------------------------------------
+  const WEB_SOURCES = [
+    { id: "bollywoodhungama", label: "Bollywood Hungama", short: "BH" },
+    { id: "ragalahari", label: "Ragalahari", short: "RL" },
+    { id: "idlebrain", label: "Idlebrain", short: "IB" },
+    { id: "gethucinema", label: "Gethu Cinema", short: "GC" },
+  ];
+  let webStoryId = null;
+  let webPhotos = [];
+  let webSelected = new Set(); // photo urls
+  let webLoading = false;
+  let webImporting = false;
+  let webSeq = 0;
+  let webLastAlbum = "";
+  let apForcedAlbum = "";
+  let webInitialized = false;
+
+  function webStoryActressName(s) {
+    if (!s) return "";
+    const a = displayCardActress(s);
+    if (a && a !== "Multiple") return a;
+    return (s.actress || "").trim();
+  }
+
+  function preparePanelFindWeb(s) {
+    if (!webInitialized) {
+      webInitialized = true;
+      let saved = "";
+      try { saved = localStorage.getItem("sg_photos_web_actress") || ""; } catch (_) {}
+      if (saved && !$("panelWebQuery").value) {
+        $("panelWebQuery").value = saved;
+        $("panelWebAlbum").value = saved;
+      }
+      renderPanelWebGrid();
+    }
+    return;
+    /* legacy story-bound behaviour (unused) */
+    if (!s) return;
+    if (webStoryId !== s.id) {
+      webStoryId = s.id;
+      webSeq++;
+      webPhotos = [];
+      webSelected = new Set();
+      webLoading = false;
+      const name = webStoryActressName(s);
+      $("panelWebQuery").value = name;
+      $("panelWebAlbum").value = name;
+      $("panelWebBadges").innerHTML = "";
+      $("panelWebResult").classList.add("hidden");
+      $("panelWebResult").innerHTML = "";
+      $("panelWebScroll").innerHTML = '<div class="ap-status" id="panelWebStatus">Pick an actress or type a name, then click “Fetch from Web”.</div>';
+      $("panelWebFetchBtn").disabled = false;
+      $("panelWebFetchBtn").textContent = "Fetch from Web";
+    }
+    renderPanelWebGrid();
+  }
+
+  function selectedWebSources() {
+    return [...$("panelWebSources").querySelectorAll("input[data-web-source]:checked")].map((i) => i.dataset.webSource);
+  }
+
+  function renderWebBadges(sources, loadingIds) {
+    const box = $("panelWebBadges");
+    if (loadingIds) {
+      box.innerHTML = loadingIds.map((id) => {
+        const s = WEB_SOURCES.find((x) => x.id === id);
+        return '<span class="web-src-badge is-loading" data-web-badge="' + id + '">' + esc(s ? s.label : id) + "…</span>";
+      }).join("");
+      return;
+    }
+    if (!sources) { box.innerHTML = ""; return; }
+    box.innerHTML = WEB_SOURCES.filter((s) => sources[s.id]).map((s) => {
+      const st = sources[s.id];
+      let text;
+      let cls = "is-" + (st.status || "ok");
+      if (st.status === "blocked") text = s.label + ": blocked" + (st.message ? " (" + st.message + ")" : "");
+      else if (st.status === "error") text = s.label + ": failed" + (st.message ? " (" + st.message + ")" : "");
+      else if (!st.count) { text = s.label + ": 0"; cls = "is-empty"; }
+      else text = s.label + ": " + st.count;
+      const title = st.message || "";
+      return '<span class="web-src-badge ' + cls + '" data-web-badge="' + s.id + '" title="' + esc(title) + '">' + esc(text) + "</span>";
+    }).join("");
+  }
+
+  function updateWebSelectionUi() {
+    const n = webSelected.size;
+    $("panelWebSelectedCount").textContent = n + " selected";
+    const btn = $("panelWebImportBtn");
+    btn.disabled = n === 0 || webImporting;
+    btn.textContent = webImporting ? "Importing…" : (n ? "Import Selected to Apple Photos (" + n + ")" : "Import Selected to Apple Photos");
+    $("panelWebSelectRow").classList.toggle("hidden", !webPhotos.length);
+  }
+
+  function renderPanelWebGrid() {
+    const scroll = $("panelWebScroll");
+    if (webLoading) {
+      updateWebSelectionUi();
+      return;
+    }
+    if (!webPhotos.length) {
+      if (!scroll.querySelector(".ap-status")) {
+        scroll.innerHTML = '<div class="ap-status">Pick an actress or type a name, then click “Fetch from Web”.</div>';
+      }
+      updateWebSelectionUi();
+      return;
+    }
+    scroll.innerHTML = '<div class="panel-photo-grid" id="panelWebGrid">' + webPhotos.map((p, i) => {
+      const sel = webSelected.has(p.url);
+      const dims = p.width && p.height ? p.width + "×" + p.height : "";
+      return '<div class="panel-photo-card web-panel-card' + (sel ? " is-selected" : "") + '" data-widx="' + i + '" role="checkbox" aria-checked="' + (sel ? "true" : "false") + '" tabindex="0" title="' + esc((p.source_label || "") + (dims ? " · " + dims : "") + (p.title ? " · " + p.title : "")) + '">' +
+        '<img src="' + esc(p.proxy_url) + '" alt="' + esc(p.title || p.source_label || "Web photo") + '" loading="lazy" />' +
+        '<span class="web-check" aria-hidden="true">' + (sel ? "✓" : "") + "</span>" +
+        '<span class="web-src-tag" data-src="' + esc(p.source) + '">' + esc(p.source_short || "") + "</span>" +
+        '<button type="button" class="web-preview-btn" data-wprev="' + i + '" title="Preview larger">⤢</button>' +
+        "</div>";
+    }).join("") + "</div>";
+    scroll.querySelectorAll(".web-panel-card").forEach((card) => {
+      const toggle = () => {
+        const p = webPhotos[Number(card.dataset.widx)];
+        if (!p) return;
+        if (webSelected.has(p.url)) webSelected.delete(p.url);
+        else webSelected.add(p.url);
+        const sel = webSelected.has(p.url);
+        card.classList.toggle("is-selected", sel);
+        card.setAttribute("aria-checked", sel ? "true" : "false");
+        card.querySelector(".web-check").textContent = sel ? "✓" : "";
+        updateWebSelectionUi();
+      };
+      card.addEventListener("click", (e) => {
+        if (e.target.closest(".web-preview-btn")) return;
+        toggle();
+      });
+      card.addEventListener("keydown", (e) => {
+        if (e.key === " " || e.key === "Enter") { e.preventDefault(); toggle(); }
+      });
+    });
+    scroll.querySelectorAll(".web-preview-btn").forEach((b) => {
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const i = Number(b.dataset.wprev);
+        openLightbox(webPhotos.map((p) => ({ url: p.proxy_url, path: p.url })), i, "apple");
+      });
+    });
+    updateWebSelectionUi();
+  }
+
+  async function fetchPanelWebPhotos() {
+    if (webLoading) return;
+    const query = $("panelWebQuery").value.trim();
+    if (!query) { showToast("Enter an actress name to search for."); $("panelWebQuery").focus(); return; }
+    if (!$("panelWebAlbum").value.trim()) $("panelWebAlbum").value = query;
+    const sources = selectedWebSources();
+    if (!sources.length) { showToast("Tick at least one source."); return; }
+    const limit = Number($("panelWebLimit").value) || 40;
+    const seq = ++webSeq;
+    webLoading = true;
+    webPhotos = [];
+    webSelected = new Set();
+    $("panelWebFetchBtn").disabled = true;
+    $("panelWebFetchBtn").textContent = "Fetching…";
+    $("panelWebResult").classList.add("hidden");
+    renderWebBadges(null, sources);
+    $("panelWebSelectRow").classList.add("hidden");
+    $("panelWebScroll").innerHTML = '<div class="panel-web-loading" id="panelWebLoading"><div class="spinner"></div><div>Searching ' + sources.length + " site" + (sources.length === 1 ? "" : "s") + " for “" + esc(query) + "”…<br>This can take up to a minute.</div></div>";
+    updateWebSelectionUi();
+    try {
+      const data = await api("/api/web-photos/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query, sources, limit }),
+      });
+      if (seq !== webSeq) return;
+      webPhotos = data.photos || [];
+      renderWebBadges(data.sources || {});
+      webLoading = false;
+      if (!webPhotos.length) {
+        $("panelWebScroll").innerHTML = '<div class="ap-status">No usable photos found for “' + esc(query) + "”. Try another spelling or different sources.</div>";
+        updateWebSelectionUi();
+      } else {
+        renderPanelWebGrid();
+      }
+    } catch (err) {
+      if (seq !== webSeq) return;
+      webLoading = false;
+      renderWebBadges(null);
+      $("panelWebScroll").innerHTML = '<div class="ap-status">Web search failed: ' + esc(err.message) + "</div>";
+      updateWebSelectionUi();
+    } finally {
+      if (seq === webSeq) {
+        webLoading = false;
+        $("panelWebFetchBtn").disabled = false;
+        $("panelWebFetchBtn").textContent = "Fetch from Web";
+      }
+    }
+  }
+
+  async function importSelectedWebPhotos() {
+    if (webImporting || !webSelected.size) return;
+    const album = $("panelWebAlbum").value.trim();
+    if (!album) { showToast("Enter the Apple Photos album to import into."); $("panelWebAlbum").focus(); return; }
+    const urls = webPhotos.filter((p) => webSelected.has(p.url)).map((p) => p.url);
+    webImporting = true;
+    updateWebSelectionUi();
+    const result = $("panelWebResult");
+    result.classList.remove("hidden", "is-error");
+    result.textContent = "Downloading " + urls.length + " photo" + (urls.length === 1 ? "" : "s") + " and importing into Apple Photos album “" + album + "”…";
+    try {
+      const data = await api("/api/web-photos/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ album, urls }),
+      });
+      const imported = Number(data.imported || 0);
+      const failed = data.failed || [];
+      webLastAlbum = data.album || album;
+      let msg = "Imported " + imported + " photo" + (imported === 1 ? "" : "s") + " into Apple Photos album “" + webLastAlbum + "”.";
+      if (failed.length) msg += " " + failed.length + " skipped.";
+      result.innerHTML = "<span>" + esc(msg) + "</span>" +
+        (failed.length ? "<ul>" + failed.slice(0, 6).map((f) => "<li>" + esc(f.error || "failed") + ": " + esc(String(f.url || "").split("/").pop()) + "</li>").join("") + "</ul>" : "");
+      if (imported) {
+        webSelected = new Set();
+        renderPanelWebGrid();
+        try { localStorage.setItem("sg_photos_web_actress", $("panelWebQuery").value.trim() || album); } catch (_) {}
+        loadPhotosAlbumNames(true);
+        showToast(msg);
+      }
+    } catch (err) {
+      result.classList.add("is-error");
+      result.textContent = "Import failed: " + err.message;
+    } finally {
+      webImporting = false;
+      updateWebSelectionUi();
+    }
+  }
+
+  async function showImportedAlbumInAppleTab(album) {
+    apForcedAlbum = album || "";
+    try {
+      await setPhotosPanelTab("apple");
+    } finally {
+      apForcedAlbum = "";
+    }
+    const s = stories.find((x) => x.id === activeReaderId);
+    try {
+      const data = await api("/api/apple-photos/albums");
+      apAlbums = (data.albums || []).map((a) => (typeof a === "string" ? a : a && a.name)).filter(Boolean);
+    } catch (_) {}
+    if (s) panelStoryId = s.id;
+    let match = apAlbums.find((a) => a.toLowerCase() === String(album || "").toLowerCase()) || album;
+    if (match && !apAlbums.includes(match)) {
+      // Newly created album: keep it selectable even if the album list lags behind.
+      apAlbums = apAlbums.concat([match]).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    }
+    renderPanelAlbumOptions(match);
+    if (match) await loadPanelApAlbum(match, true);
+  }
+
+  $("panelWebFetchBtn").addEventListener("click", fetchPanelWebPhotos);
+  $("panelWebQuery").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); fetchPanelWebPhotos(); }
+  });
+  $("panelWebSelectAllBtn").addEventListener("click", () => {
+    webPhotos.forEach((p) => webSelected.add(p.url));
+    renderPanelWebGrid();
+  });
+  $("panelWebClearBtn").addEventListener("click", () => {
+    webSelected = new Set();
+    renderPanelWebGrid();
+  });
+  $("panelWebImportBtn").addEventListener("click", importSelectedWebPhotos);
+
+
+
+  // --- Homepage sections: Stories | Actresses | Photos -------------------------
+  let homeSection = "stories"; // stories | actresses | photos
+  let actressDetail = ""; // actress name when viewing one actress's stories
+  let photosTab = "web"; // web | downloads
+  let actressSort = "az";
+  let photosAlbumNames = [];
+  let applyingRoute = false;
+
+  const STORY_SORT_HTML = $("sortSelect").innerHTML;
+
+  function sectionHash() {
+    if (homeSection === "actresses") {
+      return "#section=actresses" + (actressDetail ? "&actress=" + encodeURIComponent(actressDetail) : "");
+    }
+    if (homeSection === "photos") {
+      return "#section=photos" + (photosTab === "downloads" ? "&tab=downloads" : "");
+    }
+    return "";
+  }
+
+  function readSectionFromUrl() {
+    const raw = (location.hash || "").replace(/^#/, "");
+    const params = new URLSearchParams(raw);
+    if (params.get("story")) return null; // story reader owns the URL
+    const sec = params.get("section");
+    return {
+      section: sec === "actresses" || sec === "photos" ? sec : "stories",
+      actress: params.get("actress") || "",
+      tab: params.get("tab") === "downloads" ? "downloads" : "web",
+    };
+  }
+
+  function writeSectionUrl(mode) {
+    if (activeReaderId) return;
+    const url = location.pathname + location.search + sectionHash();
+    if (location.pathname + location.search + location.hash === url) return;
+    try {
+      if (mode === "push") history.pushState({ sgSection: homeSection }, "", url);
+      else history.replaceState({ sgSection: homeSection }, "", url);
+    } catch (_) {}
+  }
+
+  function applySectionFromUrl() {
+    const r = readSectionFromUrl();
+    if (!r) return;
+    applyingRoute = true;
+    try {
+      actressDetail = r.section === "actresses" ? r.actress : "";
+      if (r.section === "photos") photosTab = r.tab;
+      setHomeSection(r.section, { history: null });
+    } finally {
+      applyingRoute = false;
+    }
+  }
+
+  function setHomeSection(section, opts = {}) {
+    homeSection = ["stories", "actresses", "photos"].includes(section) ? section : "stories";
+    if (homeSection !== "actresses" && opts.keepActress !== true) actressDetail = "";
+    $("galleryWrap").classList.toggle("hidden", homeSection !== "stories");
+    $("actressesWrap").classList.toggle("hidden", homeSection !== "actresses");
+    $("photosWrap").classList.toggle("hidden", homeSection !== "photos");
+    document.querySelectorAll("#sectionSwitch .seg-btn").forEach((b) => {
+      const on = b.dataset.section === homeSection;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    document.body.dataset.homeSection = homeSection;
+    // Toolbar controls that only make sense for the story grid.
+    const storyOnly = homeSection === "stories";
+    ["shuffleBtn"].forEach((id) => { if ($(id)) $(id).classList.toggle("hidden", !storyOnly); });
+    $("sortSelect").classList.toggle("hidden", homeSection === "photos");
+    $("searchInput").placeholder = homeSection === "actresses" ? "Search actresses…"
+      : homeSection === "photos" ? (photosTab === "downloads" ? "Filter downloads by filename…" : "Search…") : "Search stories, people, tags…";
+    if (homeSection === "actresses" && !actressDetail) {
+      if ($("sortSelect").dataset.mode !== "actresses") {
+        $("sortSelect").dataset.mode = "actresses";
+        $("sortSelect").innerHTML = '<option value="az">Actress A–Z</option><option value="za">Actress Z–A</option>' +
+          '<option value="stories">Most Stories</option><option value="photos">Most Photos</option>';
+      }
+      $("sortSelect").value = actressSort;
+    } else if ($("sortSelect").dataset.mode === "actresses") {
+      $("sortSelect").dataset.mode = "stories";
+      $("sortSelect").innerHTML = STORY_SORT_HTML;
+      $("sortSelect").value = sortBy;
+    }
+    if (opts.history) writeSectionUrl(opts.history);
+    renderHome();
+    if (homeSection === "photos") activatePhotosTab(photosTab);
+  }
+
+  function renderHome() {
+    if (homeSection === "actresses") renderActressesSection();
+    else if (homeSection === "photos") renderPhotosSectionChrome();
+    else renderGrid();
+  }
+
+  function activeLibraryStories() {
+    return stories.filter((s) => !s.backlog);
+  }
+
+  function actressGroupName(s) {
+    const a = displayCardActress(s);
+    return a || "Unknown";
+  }
+
+  function buildActressGroups() {
+    const groups = new Map();
+    activeLibraryStories().forEach((s) => {
+      const name = actressGroupName(s);
+      const key = name.toLowerCase();
+      if (!groups.has(key)) groups.set(key, { name, stories: [], photos: 0, cover: "" });
+      const g = groups.get(key);
+      g.stories.push(s);
+      g.photos += (s.gallery || []).length;
+      if (!g.cover && s.cover_url) g.cover = s.cover_url;
+    });
+    return [...groups.values()];
+  }
+
+  function storyCardHtml(s) {
+    const lang = s.language || "English";
+    const media = s.cover_url
+      ? '<img src="' + esc(s.cover_url) + '" loading="lazy" alt="' + esc(s.title) + '" />'
+      : '<div class="photo-fallback"><span>📖</span></div>';
+    const n = (s.gallery || []).length;
+    return '<article class="photo-card" data-id="' + esc(s.id) + '"><div class="photo-media">' + media +
+      '<div class="card-hover-layer"><div class="card-hover-top"><span class="card-photo-count">' + n + " " + (n === 1 ? "photo" : "photos") +
+      '</span><div class="card-hover-actions"><button class="card-action-btn ' + (s.favorite ? "is-fav" : "") + '" data-action="fav">' + (s.favorite ? "♥" : "♡") +
+      '</button><button class="card-action-btn" data-action="edit">✎</button></div></div>' +
+      '<div class="card-hover-bottom"><div class="hover-meta-col"><div class="hover-sub">' + esc(displayCardActress(s)) +
+      '</div></div><span class="hover-pill">' + esc(lang) + "</span></div></div></div>" +
+      '<div class="card-hover-story-name">' + esc(displayStoryTitle(s)) + "</div></article>";
+  }
+
+  function bindStoryCards(container) {
+    container.querySelectorAll(".photo-card").forEach((card) => {
+      const id = card.dataset.id;
+      card.addEventListener("click", (e) => {
+        const actBtn = e.target.closest("[data-action]");
+        if (actBtn) {
+          e.stopPropagation();
+          const st = stories.find((x) => x.id === id);
+          if (!st) return;
+          if (actBtn.dataset.action === "fav") toggleFavorite(st);
+          if (actBtn.dataset.action === "edit") openEditor(st);
+          return;
+        }
+        openReader(id);
+      });
+    });
+  }
+
+  function renderActressesSection() {
+    const grid = $("actressGrid");
+    const storyGrid = $("actressStoryGrid");
+    const empty = $("actressEmpty");
+    const bar = $("actressDetailBar");
+    if (actressDetail) {
+      const key = actressDetail.toLowerCase();
+      let list = activeLibraryStories().filter((s) => actressGroupName(s).toLowerCase() === key);
+      if (searchQuery) {
+        list = list.filter((s) => (s.title + " " + s.actress + " " + (s.tags || []).join(" ")).toLowerCase().includes(searchQuery));
+      }
+      list.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+      bar.classList.remove("hidden");
+      grid.classList.add("hidden");
+      storyGrid.classList.remove("hidden");
+      const photos = list.reduce((n, s) => n + (s.gallery || []).length, 0);
+      $("actressDetailTitle").textContent = actressDetail;
+      $("actressFindWebBtn").classList.toggle("hidden", actressDetail === "Multiple" || actressDetail === "Unknown");
+      $("actressFindWebBtn").dataset.actress = actressDetail;
+      $("viewTitle").textContent = actressDetail;
+      $("viewCount").textContent = list.length + (list.length === 1 ? " story" : " stories") + " · " + photos + (photos === 1 ? " photo" : " photos");
+      storyGrid.innerHTML = list.map(storyCardHtml).join("");
+      bindStoryCards(storyGrid);
+      empty.classList.toggle("hidden", list.length > 0);
+      return;
+    }
+    bar.classList.add("hidden");
+    storyGrid.classList.add("hidden");
+    grid.classList.remove("hidden");
+    let groups = buildActressGroups();
+    if (searchQuery) groups = groups.filter((g) => g.name.toLowerCase().includes(searchQuery));
+    groups.sort((a, b) => {
+      if (actressSort === "za") return b.name.localeCompare(a.name);
+      if (actressSort === "stories") return b.stories.length - a.stories.length || a.name.localeCompare(b.name);
+      if (actressSort === "photos") return b.photos - a.photos || a.name.localeCompare(b.name);
+      return a.name.localeCompare(b.name);
+    });
+    $("viewTitle").textContent = "Actresses";
+    $("viewCount").textContent = groups.length + (groups.length === 1 ? " actress" : " actresses");
+    grid.innerHTML = groups.map((g) => {
+      const media = g.cover ? '<img src="' + esc(g.cover) + '" loading="lazy" alt="' + esc(g.name) + '" />'
+        : '<div class="photo-fallback"><span>◉</span></div>';
+      const ns = g.stories.length;
+      const storyLabel = ns + (ns === 1 ? " story" : " stories");
+      const photoLabel = g.photos + (g.photos === 1 ? " photo" : " photos");
+      // Mirrors the story cards: photo only at rest, details on hover.
+      // The actress name also appears below the photo in the story-name style.
+      return '<article class="photo-card actress-card" data-actress="' + esc(g.name) + '" tabindex="0"><div class="photo-media">' + media +
+        '<div class="card-hover-layer">' +
+        '<div class="card-hover-top"><span class="card-photo-count actress-photo-count">' + photoLabel + "</span></div>" +
+        '<div class="card-hover-bottom"><div class="hover-meta-col"><div class="actress-hover-name">' + esc(g.name) + "</div></div>" +
+        '<span class="hover-pill actress-story-count">' + storyLabel + "</span></div>" +
+        "</div></div>" +
+        '<div class="card-hover-story-name">' + esc(g.name) + "</div></article>";
+    }).join("");
+    grid.querySelectorAll(".actress-card").forEach((card) => {
+      const open = () => {
+        actressDetail = card.dataset.actress;
+        writeSectionUrl("push");
+        renderActressesSection();
+        $("actressesWrap").scrollTop = 0;
+      };
+      card.addEventListener("click", open);
+      card.addEventListener("keydown", (e) => { if (e.key === "Enter") open(); });
+    });
+    empty.classList.toggle("hidden", groups.length > 0);
+  }
+
+  function renderPhotosSectionChrome() {
+    $("viewTitle").textContent = "Photos";
+    $("viewCount").textContent = photosTab === "downloads" ? "From Downloads" : "Find Web";
+    $("photosSectionHint").textContent = photosTab === "downloads"
+      ? "Sort images in ~/Downloads into Apple Photos albums."
+      : "Find photos on the web and import them into an Apple Photos album.";
+  }
+
+  function actressNamesForPicker() {
+    return buildActressGroups().map((g) => g.name).filter((n) => n !== "Multiple" && n !== "Unknown")
+      .sort((a, b) => a.localeCompare(b));
+  }
+
+  function refreshPhotosPickers() {
+    const pick = $("photosWebActressPick");
+    const cur = pick.value;
+    pick.innerHTML = '<option value="">Pick actress…</option>' + actressNamesForPicker().map((n) => '<option value="' + esc(n) + '">' + esc(n) + "</option>").join("");
+    if ([...pick.options].some((o) => o.value === cur)) pick.value = cur;
+    const names = [...new Set(actressNamesForPicker().concat(photosAlbumNames))].sort((a, b) => a.localeCompare(b));
+    $("photosAlbumDatalist").innerHTML = names.map((n) => '<option value="' + esc(n) + '"></option>').join("");
+  }
+
+  async function loadPhotosAlbumNames(refresh) {
+    try {
+      const data = await api("/api/apple-photos/albums" + (refresh ? "?refresh=1" : ""));
+      photosAlbumNames = (data.albums || []).map((a) => (typeof a === "string" ? a : a && a.name)).filter(Boolean);
+    } catch (_) {}
+    refreshPhotosPickers();
+  }
+
+  function activatePhotosTab(tab) {
+    photosTab = tab === "downloads" ? "downloads" : "web";
+    $("photosTabWeb").classList.toggle("active", photosTab === "web");
+    $("photosTabDownloads").classList.toggle("active", photosTab === "downloads");
+    $("photosFindWebPane").classList.toggle("hidden", photosTab !== "web");
+    $("photosDownloadsPane").classList.toggle("hidden", photosTab !== "downloads");
+    renderPhotosSectionChrome();
+    $("searchInput").placeholder = photosTab === "downloads" ? "Filter downloads by filename…" : "Search…";
+    refreshPhotosPickers();
+    if (photosTab === "web") preparePanelFindWeb(null);
+    if (photosTab === "downloads") loadDownloads();
+    if (!photosAlbumNames.length) loadPhotosAlbumNames(false);
+  }
+
+  function openPhotosFindWebFor(name) {
+    if (activeReaderId) closeReader();
+    photosTab = "web";
+    setHomeSection("photos", { history: "push" });
+    if (name) {
+      $("panelWebQuery").value = name;
+      $("panelWebAlbum").value = name;
+      const pick = $("photosWebActressPick");
+      pick.value = [...pick.options].some((o) => o.value === name) ? name : "";
+      try { localStorage.setItem("sg_photos_web_actress", name); } catch (_) {}
+    }
+    $("panelWebQuery").focus();
+  }
+
+  $("sectionSwitch").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-section]");
+    if (!b) return;
+    if (b.dataset.section === "actresses") actressDetail = "";
+    setHomeSection(b.dataset.section, { history: "push" });
+  });
+  $("actressBackBtn").addEventListener("click", () => {
+    actressDetail = "";
+    writeSectionUrl("push");
+    renderActressesSection();
+  });
+  $("actressFindWebBtn").addEventListener("click", () => openPhotosFindWebFor($("actressFindWebBtn").dataset.actress || actressDetail));
+  $("photosTabs").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-photos-tab]");
+    if (!b) return;
+    activatePhotosTab(b.dataset.photosTab);
+    writeSectionUrl("push");
+  });
+  $("photosWebActressPick").addEventListener("change", (e) => {
+    const name = e.target.value;
+    if (!name) return;
+    $("panelWebQuery").value = name;
+    $("panelWebAlbum").value = name;
+    try { localStorage.setItem("sg_photos_web_actress", name); } catch (_) {}
+  });
+
+
+  // --- Photos → From Downloads -------------------------------------------------
+  let dlImages = [];
+  let dlSelected = new Set(); // rel_path
+  let dlImporting = false;
+  let dlTrashing = false;
+  let dlLoadedOnce = false;
+  let dlSeq = 0;
+  let dlFolder = "all";
+
+  function dlVisibleImages() {
+    if (homeSection === "photos" && photosTab === "downloads" && searchQuery) {
+      return dlImages.filter((im) => (im.name + " " + im.folder).toLowerCase().includes(searchQuery));
+    }
+    return dlImages;
+  }
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+    return Math.max(1, Math.round(n / 1024)) + " KB";
+  }
+
+  function updateDlSelectionUi() {
+    const n = dlSelected.size;
+    $("dlSelectedCount").textContent = n + " selected";
+    const btn = $("dlImportBtn");
+    btn.disabled = n === 0 || dlImporting;
+    btn.textContent = dlImporting ? "Importing…" : (n ? "Import Selected to Apple Photos (" + n + ")" : "Import Selected to Apple Photos");
+    const trashBtn = $("dlTrashBtn");
+    if (trashBtn) {
+      trashBtn.disabled = n === 0 || dlImporting || dlTrashing;
+      trashBtn.textContent = dlTrashing ? "Moving to Trash…" : (n ? "Move to Trash (" + n + ")" : "Move to Trash");
+    }
+    btn.disabled = n === 0 || dlImporting || dlTrashing;
+    $("dlSelectRow").classList.toggle("hidden", !dlImages.length);
+  }
+
+  function renderDownloadsGrid() {
+    const scroll = $("dlScroll");
+    const list = dlVisibleImages();
+    if (!dlImages.length) {
+      scroll.innerHTML = '<div class="ap-status">No images found in this Downloads folder.</div>';
+      updateDlSelectionUi();
+      return;
+    }
+    if (!list.length) {
+      scroll.innerHTML = '<div class="ap-status">No Downloads images match “' + esc(searchQuery) + "”.</div>";
+      updateDlSelectionUi();
+      return;
+    }
+    scroll.innerHTML = '<div class="downloads-grid" id="dlGrid">' + list.map((im) => {
+      const sel = dlSelected.has(im.rel_path);
+      const when = im.mtime ? new Date(im.mtime * 1000).toLocaleDateString() : "";
+      return '<div class="dl-card' + (sel ? " is-selected" : "") + '" data-dl="' + esc(im.rel_path) + '" role="checkbox" aria-checked="' + (sel ? "true" : "false") + '" tabindex="0" title="' + esc(im.rel_path + " · " + fmtBytes(im.size) + (when ? " · " + when : "")) + '">' +
+        '<div class="dl-thumb"><img src="' + esc(im.url) + '" alt="' + esc(im.name) + '" loading="lazy" />' +
+        '<span class="web-check" aria-hidden="true">' + (sel ? "✓" : "") + "</span>" +
+        '<button type="button" class="web-preview-btn dl-preview-btn" data-dlprev="' + esc(im.rel_path) + '" title="View full size (or double-click the photo)">⤢ Full size</button></div>' +
+        '<div class="dl-caption"><span class="dl-name">' + esc(im.name) + '</span><span class="dl-size">' + esc(fmtBytes(im.size)) + "</span></div>" +
+        "</div>";
+    }).join("") + "</div>";
+    scroll.querySelectorAll(".dl-card").forEach((card) => {
+      const toggle = () => {
+        const rel = card.dataset.dl;
+        if (dlSelected.has(rel)) dlSelected.delete(rel);
+        else dlSelected.add(rel);
+        const sel = dlSelected.has(rel);
+        card.classList.toggle("is-selected", sel);
+        card.setAttribute("aria-checked", sel ? "true" : "false");
+        card.querySelector(".web-check").textContent = sel ? "✓" : "";
+        updateDlSelectionUi();
+      };
+      card.addEventListener("click", (e) => {
+        if (e.target.closest(".web-preview-btn")) return;
+        toggle();
+      });
+      card.addEventListener("dblclick", (e) => {
+        if (e.target.closest(".web-preview-btn")) return;
+        const pb = card.querySelector("[data-dlprev]");
+        if (pb) pb.click();
+      });
+      card.addEventListener("keydown", (e) => {
+        if (e.key === " " || e.key === "Enter") { e.preventDefault(); toggle(); }
+      });
+    });
+    scroll.querySelectorAll("[data-dlprev]").forEach((b) => {
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const rel = b.dataset.dlprev;
+        const items = list.map((im) => ({ url: im.url, path: im.rel_path }));
+        openLightbox(items, Math.max(0, list.findIndex((im) => im.rel_path === rel)), "downloads");
+      });
+    });
+    updateDlSelectionUi();
+  }
+
+  async function loadDownloads() {
+    const seq = ++dlSeq;
+    const folder = $("dlFolderSelect").value || dlFolder || "all";
+    const sort = $("dlSortSelect").value || "newest";
+    if (!dlLoadedOnce) $("dlScroll").innerHTML = '<div class="ap-status">Loading images from Downloads…</div>';
+    try {
+      const data = await api("/api/downloads/images?folder=" + encodeURIComponent(folder) + "&sort=" + encodeURIComponent(sort));
+      if (seq !== dlSeq) return;
+      dlLoadedOnce = true;
+      dlImages = data.images || [];
+      const present = new Set(dlImages.map((im) => im.rel_path));
+      dlSelected = new Set([...dlSelected].filter((p) => present.has(p)));
+      const sel = $("dlFolderSelect");
+      sel.innerHTML = (data.folders || []).map((f) => '<option value="' + esc(f.id) + '">' + esc(f.label) + " (" + f.count + ")</option>").join("");
+      sel.value = [...sel.options].some((o) => o.value === folder) ? folder : "all";
+      dlFolder = sel.value;
+      $("dlCount").textContent = data.count + (data.count === 1 ? " image" : " images");
+      renderDownloadsGrid();
+    } catch (err) {
+      if (seq !== dlSeq) return;
+      $("dlScroll").innerHTML = '<div class="ap-status">Could not read Downloads: ' + esc(err.message) + "</div>";
+    }
+  }
+
+  async function importSelectedDownloads() {
+    if (dlImporting || !dlSelected.size) return;
+    const album = $("dlAlbum").value.trim();
+    if (!album) { showToast("Enter the Apple Photos album to import into."); $("dlAlbum").focus(); return; }
+    const paths = dlImages.filter((im) => dlSelected.has(im.rel_path)).map((im) => im.rel_path);
+    const moveToTrash = $("dlMoveToTrash").checked;
+    dlImporting = true;
+    updateDlSelectionUi();
+    const result = $("dlResult");
+    result.classList.remove("hidden", "is-error");
+    result.textContent = "Importing " + paths.length + (paths.length === 1 ? " photo" : " photos") + " into Apple Photos album “" + album + "”…";
+    try {
+      const data = await api("/api/downloads/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ album, paths, move_to_trash: moveToTrash }),
+      });
+      const imported = Number(data.imported || 0);
+      const failed = data.failed || [];
+      let msg = "Imported " + imported + (imported === 1 ? " photo" : " photos") + " into Apple Photos album “" + (data.album || album) + "”.";
+      if (failed.length) msg += " " + failed.length + " skipped.";
+      if (moveToTrash) msg += " Moved " + Number(data.trashed || 0) + " to Trash.";
+      result.innerHTML = "<span>" + esc(msg) + "</span>" +
+        (failed.length ? "<ul>" + failed.slice(0, 6).map((f) => "<li>" + esc(f.error || "failed") + ": " + esc(f.path || "") + "</li>").join("") + "</ul>" : "");
+      if (imported) {
+        dlSelected = new Set();
+        showToast(msg);
+        loadPhotosAlbumNames(true);
+        if (moveToTrash) await loadDownloads();
+        else renderDownloadsGrid();
+      }
+    } catch (err) {
+      result.classList.add("is-error");
+      result.textContent = "Import failed: " + err.message;
+    } finally {
+      dlImporting = false;
+      updateDlSelectionUi();
+    }
+  }
+
+  $("dlFolderSelect").addEventListener("change", () => { dlFolder = $("dlFolderSelect").value; loadDownloads(); });
+  $("dlSortSelect").addEventListener("change", () => loadDownloads());
+  $("dlRefreshBtn").addEventListener("click", () => loadDownloads());
+  $("dlSelectAllBtn").addEventListener("click", () => {
+    dlVisibleImages().forEach((im) => dlSelected.add(im.rel_path));
+    renderDownloadsGrid();
+  });
+  $("dlClearBtn").addEventListener("click", () => { dlSelected = new Set(); renderDownloadsGrid(); });
+  async function trashSelectedDownloads() {
+    if (dlTrashing || dlImporting || !dlSelected.size) return;
+    const paths = dlImages.filter((im) => dlSelected.has(im.rel_path)).map((im) => im.rel_path);
+    if (!paths.length) return;
+    const n = paths.length;
+    dlTrashing = true;
+    updateDlSelectionUi();
+    const result = $("dlResult");
+    result.classList.remove("hidden", "is-error");
+    result.textContent = "Moving " + n + (n === 1 ? " photo" : " photos") + " to Trash…";
+    try {
+      const data = await api("/api/downloads/trash", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paths }),
+      });
+      const trashed = Number(data.trashed || 0);
+      const failed = data.failed || [];
+      let msg = "Moved " + trashed + (trashed === 1 ? " photo" : " photos") + " to Trash.";
+      if (failed.length) msg += " " + failed.length + " skipped.";
+      const gone = new Set(data.trashed_paths || (failed.length ? [] : paths));
+      dlImages = dlImages.filter((im) => !gone.has(im.rel_path));
+      gone.forEach((p) => dlSelected.delete(p));
+      result.innerHTML = "<span>" + esc(msg) + "</span>" +
+        (failed.length ? "<ul>" + failed.slice(0, 6).map((f) => "<li>" + esc(f.error || "failed") + ": " + esc(f.path || "") + "</li>").join("") + "</ul>" : "");
+      renderDownloadsGrid();
+      // Refresh folder counts/labels; keep the status message visible.
+      await loadDownloads();
+      result.classList.remove("hidden");
+    } catch (err) {
+      result.classList.add("is-error");
+      result.textContent = "Move to Trash failed: " + err.message;
+    } finally {
+      dlTrashing = false;
+      updateDlSelectionUi();
+    }
+  }
+
+  $("dlImportBtn").addEventListener("click", importSelectedDownloads);
+  $("dlTrashBtn").addEventListener("click", trashSelectedDownloads);
 
   initTheme();
   loadStories();

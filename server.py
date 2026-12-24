@@ -1842,6 +1842,1233 @@ def remove_text_from_html_file(html_path, selected_text):
     return False
 
 
+
+# ---------------------------------------------------------------------------
+# Find Web tab: fetch candidate photos from public gallery sites
+# (Bollywood Hungama, Ragalahari, Idlebrain, Gethu Cinema) and import the
+# user's selection into an Apple Photos album. Stdlib only.
+# ---------------------------------------------------------------------------
+import concurrent.futures
+import hashlib
+import html as _html_entities
+import ipaddress
+import socket
+import tempfile
+import urllib.error
+import urllib.request
+import zlib
+
+WEB_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+WEB_SOURCES = [
+    ("bollywoodhungama", "Bollywood Hungama", "BH"),
+    ("ragalahari", "Ragalahari", "RL"),
+    ("idlebrain", "Idlebrain", "IB"),
+    ("gethucinema", "Gethu Cinema", "GC"),
+]
+WEB_SOURCE_IDS = [s[0] for s in WEB_SOURCES]
+WEB_SOURCE_LABELS = {s[0]: s[1] for s in WEB_SOURCES}
+WEB_SOURCE_SHORT = {s[0]: s[2] for s in WEB_SOURCES}
+WEB_REFERERS = {
+    "bollywoodhungama": "https://www.bollywoodhungama.com/",
+    "ragalahari": "https://www.ragalahari.com/",
+    "idlebrain": "https://www.idlebrain.com/",
+    "gethucinema": "https://www.gethucinema.com/",
+}
+WEB_DEFAULT_LIMIT = 40
+WEB_MAX_LIMIT = 80
+WEB_MAX_IMAGE_BYTES = 30 * 1024 * 1024
+WEB_MIN_IMPORT_BYTES = 20 * 1024
+WEB_MIN_SIDE = 300
+WEB_CACHE_DIR = os.path.join(tempfile.gettempdir(), "story-gallery-web-cache")
+_WEB_PAGE_CACHE = {}
+_WEB_PAGE_CACHE_LOCK = threading.Lock()
+_WEB_PAGE_TTL = 15 * 60
+
+
+class WebFetchError(Exception):
+    def __init__(self, message, status=None, blocked=False):
+        super().__init__(message)
+        self.status = status
+        self.blocked = blocked
+
+
+def _web_host_is_public(host):
+    host = (host or "").strip().strip("[]").lower()
+    if not host or host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        addr = info[4][0]
+        try:
+            ip = ipaddress.ip_address(addr.split("%")[0])
+        except ValueError:
+            return False
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+                or ip.is_reserved or ip.is_unspecified):
+            return False
+    return True
+
+
+def web_url_is_safe(url):
+    """http/https only, and the host must resolve only to public IP addresses."""
+    try:
+        p = urllib.parse.urlparse(url)
+    except Exception:
+        return False
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return False
+    if p.username or p.password:
+        return False
+    return _web_host_is_public(p.hostname)
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not web_url_is_safe(newurl):
+            raise WebFetchError("Blocked redirect to a non-public address", blocked=True)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_WEB_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _web_referer_for(url):
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    for key in WEB_REFERERS:
+        if key in host:
+            return WEB_REFERERS[key]
+    p = urllib.parse.urlparse(url)
+    return f"{p.scheme}://{p.netloc}/"
+
+
+def web_http_get(url, timeout=20, max_bytes=WEB_MAX_IMAGE_BYTES, accept=None, referer=None):
+    """GET a URL with browser-like headers. Returns (bytes, content_type, final_url)."""
+    if not web_url_is_safe(url):
+        raise WebFetchError("URL is not allowed (only public http/https addresses)", blocked=True)
+    headers = {
+        "User-Agent": WEB_UA,
+        "Accept": accept or "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/*,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
+        "Referer": referer or _web_referer_for(url),
+    }
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with _WEB_OPENER.open(req, timeout=timeout) as resp:
+            data = resp.read(max_bytes + 1)
+            enc = (resp.headers.get("Content-Encoding") or "").lower()
+            ctype = resp.headers.get("Content-Type") or ""
+            final = resp.geturl()
+    except urllib.error.HTTPError as e:
+        blocked = e.code in (401, 403, 429, 503)
+        raise WebFetchError(f"HTTP {e.code}", status=e.code, blocked=blocked)
+    except WebFetchError:
+        raise
+    except Exception as e:
+        # Some endpoints (e.g. Gethu Cinema's WordPress REST search) stall HTTP/1.1
+        # clients, which is all urllib speaks. Retry once through the system curl,
+        # which negotiates HTTP/2.
+        if isinstance(e, WebFetchError):
+            raise
+        return _web_curl_get(url, headers, timeout=timeout, max_bytes=max_bytes, cause=e)
+    if len(data) > max_bytes:
+        raise WebFetchError("Response too large")
+    if enc == "gzip":
+        try:
+            data = zlib.decompress(data, 16 + zlib.MAX_WBITS)
+        except Exception:
+            pass
+    elif enc == "deflate":
+        try:
+            data = zlib.decompress(data)
+        except Exception:
+            try:
+                data = zlib.decompress(data, -zlib.MAX_WBITS)
+            except Exception:
+                pass
+    return data, ctype, final
+
+
+def _web_curl_get(url, headers, timeout=20, max_bytes=WEB_MAX_IMAGE_BYTES, cause=None):
+    curl = "/usr/bin/curl" if os.path.exists("/usr/bin/curl") else shutil.which("curl")
+    if not curl:
+        raise WebFetchError(f"{type(cause).__name__}: {cause}")
+    last = None
+    for attempt in range(2):
+        cmd = [curl, "-sS", "-L", "--compressed", "--max-time", str(int(timeout) + 10),
+               "--max-redirs", "5", "-w", "\n%{http_code} %{url_effective}"]
+        for k, v in headers.items():
+            if k.lower() == "accept-encoding":
+                continue
+            cmd += ["-H", f"{k}: {v}"]
+        cmd.append(url)
+        try:
+            res = subprocess.run(cmd, capture_output=True, timeout=timeout + 15)
+        except Exception as e:
+            last = f"{type(e).__name__}: {e}"
+            continue
+        out = res.stdout
+        body, _, trailer = out.rpartition(b"\n")
+        parts = trailer.decode("utf-8", "ignore").split(" ", 1)
+        try:
+            code = int(parts[0])
+        except (ValueError, IndexError):
+            code = 0
+        final = parts[1].strip() if len(parts) > 1 else url
+        if code == 0:
+            last = (res.stderr.decode("utf-8", "ignore").strip() or f"curl exit {res.returncode}")
+            continue
+        if not web_url_is_safe(final):
+            raise WebFetchError("Blocked redirect to a non-public address", blocked=True)
+        if code >= 400:
+            raise WebFetchError(f"HTTP {code}", status=code, blocked=code in (401, 403, 429, 503))
+        if len(body) > max_bytes:
+            raise WebFetchError("Response too large")
+        return body, "", final
+    raise WebFetchError(f"Timed out ({last})")
+
+
+def web_get_text(url, timeout=20, cache=True):
+    now = time.time()
+    if cache:
+        with _WEB_PAGE_CACHE_LOCK:
+            hit = _WEB_PAGE_CACHE.get(url)
+            if hit and now - hit[0] < _WEB_PAGE_TTL:
+                return hit[1], hit[2]
+    data, _ctype, final = web_http_get(url, timeout=timeout, max_bytes=20 * 1024 * 1024)
+    text = data.decode("utf-8", errors="ignore")
+    if cache:
+        with _WEB_PAGE_CACHE_LOCK:
+            if len(_WEB_PAGE_CACHE) > 300:
+                _WEB_PAGE_CACHE.clear()
+            _WEB_PAGE_CACHE[url] = (now, text, final)
+    return text, final
+
+
+def _web_parallel(fn, items, workers=8, timeout=60):
+    """Map fn over items concurrently, keeping order; failures/timeouts become None."""
+    items = list(items)
+    if not items:
+        return []
+    results = [None] * len(items)
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(items)))
+    try:
+        futs = {ex.submit(fn, it): i for i, it in enumerate(items)}
+        done, _not_done = concurrent.futures.wait(futs, timeout=timeout)
+        for f in done:
+            try:
+                results[futs[f]] = f.result()
+            except Exception:
+                results[futs[f]] = None
+    finally:
+        ex.shutdown(wait=False)
+    return results
+
+
+def _web_abs(base, link):
+    link = _html_entities.unescape((link or "").strip())
+    if link.startswith("~/"):
+        link = "/" + link[2:]
+    if link.startswith("//"):
+        link = "https:" + link
+    return urllib.parse.urljoin(base, link)
+
+
+def _web_norm_tokens(text):
+    text = _html_entities.unescape(text or "").lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return [t for t in text.split() if t]
+
+
+def _web_collapse(tok):
+    return re.sub(r"(.)\1+", r"\1", tok)
+
+
+def _web_tokens_match(query_tokens, name_tokens):
+    """True when name is the queried person: equal tokens, spelling variants
+    (aggarwal/agarwal), or the site uses a shorter form ("Trisha" for "Trisha Krishnan")."""
+    if not query_tokens or not name_tokens:
+        return False
+    q = [_web_collapse(t) for t in query_tokens]
+    n = [_web_collapse(t) for t in name_tokens]
+    if q == n:
+        return True
+    if len(n) < len(q) and q[:len(n)] == n:
+        return True
+    return False
+
+
+def _web_slug(text):
+    return "-".join(_web_norm_tokens(text))
+
+
+def _web_image_kind(data):
+    if not data or len(data) < 12:
+        return None
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def _web_image_dims(data):
+    for parser in (_png_dimensions, _gif_dimensions, _jpeg_dimensions, _webp_dimensions):
+        try:
+            d = parser(data)
+        except Exception:
+            d = None
+        if d:
+            return d
+    return None
+
+
+_WEB_JUNK_RE = re.compile(
+    r"(logo|favicon|icon|avatar|placeholder|banner|advert|sprite|spacer|blank|loader|preload|"
+    r"galthumb|galpreload|button|badge|watermark)",
+    re.I,
+)
+
+
+def _web_is_junk_url(url):
+    path = urllib.parse.urlparse(url).path.lower()
+    if not re.search(r"\.(jpe?g|png|webp)$", path):
+        return True
+    name = path.rsplit("/", 1)[-1]
+    return bool(_WEB_JUNK_RE.search(name)) or "taboola" in url.lower()
+
+
+def _web_dedupe_key(url):
+    p = urllib.parse.urlparse(url)
+    path = p.path.lower()
+    path = re.sub(r"-\d{2,4}x\d{2,4}(?=\.(?:jpe?g|png|webp)$)", "", path)
+    return path
+
+
+# --- Bollywood Hungama -------------------------------------------------------
+
+def _bh_find_slug(query):
+    qtokens = _web_norm_tokens(query)
+    slug = _web_slug(query)
+    tried = []
+
+    def check(cand, loose=False):
+        if not cand or cand in tried:
+            return None
+        tried.append(cand)
+        try:
+            text, _final = web_get_text(f"https://www.bollywoodhungama.com/celebrity/{cand}/")
+        except WebFetchError as e:
+            if e.status == 404:
+                return None
+            raise
+        m = re.search(r'rel="canonical" href="https://www\.bollywoodhungama\.com/celebrity/([^/"]+)/', text)
+        final_slug = m.group(1) if m else cand
+        t = re.search(r"<title>([^<]*)", text)
+        title = _html_entities.unescape(t.group(1)).strip() if t else ""
+        name = title.split(",")[0].strip()
+        names = (_web_norm_tokens(name), _web_norm_tokens(final_slug.replace("-", " ")))
+        for n in names:
+            if _web_tokens_match(qtokens, n):
+                return final_slug
+            # Search-derived candidate for a one-word query: accept "Trisha Krishnan" for "Trisha".
+            if loose and len(qtokens) == 1 and n[:1] == qtokens:
+                return final_slug
+        return None
+
+    found = check(slug)
+    if found:
+        return found
+    # Fall back to the site's search results (celebrity links and photo gallery URLs carry the slug).
+    try:
+        text, _ = web_get_text("https://www.bollywoodhungama.com/?s=" + urllib.parse.quote_plus(query))
+    except WebFetchError:
+        text = ""
+    cands = []
+    for m in re.finditer(r'href="https://www\.bollywoodhungama\.com/celebrity/([^/"?]+)/[^"]*"[^>]*title="([^"]*)"', text):
+        if _web_tokens_match(qtokens, _web_norm_tokens(m.group(2))) and m.group(1) not in cands:
+            cands.append(m.group(1))
+    for m in re.finditer(r'bollywoodhungama\.com/photos/[a-z\-]+/([^/"?]+)/', text):
+        s = m.group(1)
+        stoks = _web_norm_tokens(s.replace("-", " "))
+        # A one-word query ("Trisha") may map to a fuller slug ("trisha-krishnan").
+        first_word = len(qtokens) == 1 and stoks[:1] == qtokens and s != "thug-life"
+        if s not in cands and (_web_tokens_match(qtokens, stoks) or first_word):
+            cands.append(s)
+    for c in cands[:4]:
+        found = check(c, loose=True)
+        if found:
+            return found
+    return None
+
+
+def _bh_listing_entries(slug, category, max_pages=4):
+    entries = []
+    for page in range(1, max_pages + 1):
+        url = f"https://www.bollywoodhungama.com/photos/{category}/{slug}/"
+        if page > 1:
+            url += f"page/{page}/"
+        try:
+            text, _ = web_get_text(url)
+        except WebFetchError as e:
+            if e.status == 404:
+                break
+            raise
+        pat = re.compile(
+            r'<a[^>]*href="(https://www\.bollywoodhungama\.com/photos/' + re.escape(category) + r"/" + re.escape(slug)
+            + r'/[^"/]+/)"[^>]*>(.*?)</a>', re.S)
+        new = 0
+        for m in pat.finditer(text):
+            imgs = re.findall(r'(?:data-src|src)=[\'"](https?://[^\'"]+\.(?:jpe?g|png|webp))', m.group(2), re.I)
+            if not imgs:
+                continue
+            full = re.sub(r"-\d{2,4}x\d{2,4}(?=\.(?:jpe?g|png|webp)$)", "", imgs[0], flags=re.I)
+            if not any(e[0] == full for e in entries):
+                entries.append((full, m.group(1)))
+                new += 1
+        if new == 0:
+            break
+    return entries
+
+
+def fetch_bollywoodhungama(query, cap):
+    slug = _bh_find_slug(query)
+    if not slug:
+        return [], f"No Bollywood Hungama celebrity page matched “{query}”"
+    groups = [_bh_listing_entries(slug, cat) for cat in ("celeb-photos", "celeb-wallpapers")]
+    out = []
+    idx = 0
+    # Interleave photos and wallpapers, newest listings first.
+    while any(idx < len(g) for g in groups):
+        for g in groups:
+            if idx < len(g):
+                full, page = g[idx]
+                out.append({"url": full, "page": page,
+                            "title": page.rstrip("/").rsplit("/", 1)[-1].replace("-", " ")})
+        idx += 1
+    return out, f"Celebrity page: {slug.replace('-', ' ').title()}"
+
+
+# --- Ragalahari --------------------------------------------------------------
+
+def _rl_find_profile(query):
+    qtokens = _web_norm_tokens(query)
+    if not qtokens or not qtokens[0][0].isalpha():
+        return None, None
+    first = qtokens[0][0]
+    best = None
+    want = [_web_collapse(t) for t in qtokens]
+    for listing in (f"https://www.ragalahari.com/actress/{first}/starzonesearch.aspx",
+                    f"https://www.ragalahari.com/{first}/starzonesearch.aspx"):
+        try:
+            text, _final = web_get_text(listing)
+        except WebFetchError as e:
+            if e.status == 404:
+                continue
+            raise
+        exact, loose = [], []
+        for m in re.finditer(r'<a[^>]*href=[\'"](/stars/profile/\d+/[^\'"]+\.aspx)[\'"][^>]*>([^<]*)</a>', text, re.I):
+            name = _html_entities.unescape(m.group(2)).strip()
+            ntok = _web_norm_tokens(re.sub(r"\(\d+\)", "", name))
+            if [_web_collapse(t) for t in ntok] == want:
+                exact.append((m.group(1), name))
+            elif _web_tokens_match(qtokens, ntok):
+                loose.append((m.group(1), name))
+        if exact:
+            best = exact[0]
+            break
+        if loose and not best:
+            best = loose[0]
+    if not best:
+        return None, None
+    return _web_abs("https://www.ragalahari.com/", best[0]), best[1]
+
+
+def _rl_gallery_images(gallery_url):
+    try:
+        text, final = web_get_text(gallery_url)
+    except WebFetchError:
+        return []
+    found = []
+    for m in re.finditer(r"<img[^>]+>", text, re.I):
+        tag = m.group(0)
+        for s in re.findall(r'(?:data-srcset|src)=[\'"]\s*([^\'"]+)', tag):
+            s = s.strip()
+            low = s.lower()
+            if re.search(r"\d t\.jpe?g$".replace(" ", ""), low) and "thumb.jpg" not in low:
+                full = _web_abs(final, re.sub(r"t(\.(?:jpe?g|png|webp))$", r"\1", s, flags=re.I))
+                if "ragalahari.com" in full and full not in found:
+                    found.append(full)
+                break
+    return found
+
+
+def fetch_ragalahari(query, cap):
+    profile, name = _rl_find_profile(query)
+    if not profile:
+        return [], f"No Ragalahari star profile matched “{query}”"
+    text, final = web_get_text(profile)
+    start = text.find("_pagecontent_acitemgalleries")
+    end = text.find("_pagecontent_acitemmovies", start + 1) if start >= 0 else -1
+    section = text[start:end] if start >= 0 and end > start else ""
+    galleries = []
+    for m in re.finditer(r'class="galimg" href=[\'"]([^\'"]+)[\'"]', section):
+        g = _web_abs(final, m.group(1))
+        if g not in galleries and "/stars/wallpapers/" not in g:
+            galleries.append(g)
+    if not galleries:
+        return [], f"Ragalahari profile “{name}” has no galleries"
+    use = galleries[:10]
+    per_gallery = _web_parallel(_rl_gallery_images, use, workers=6, timeout=60)
+    lists = [(use[i], g) for i, g in enumerate(per_gallery) if g]
+    out = []
+    idx = 0
+    while any(idx < len(g) for _, g in lists) and len(out) < cap * 3:
+        for gurl, g in lists:
+            if idx < len(g):
+                out.append({"url": g[idx], "page": gurl, "title": name})
+        idx += 1
+    return out, f"Profile: {name} ({len(galleries)} galler{'y' if len(galleries) == 1 else 'ies'})"
+
+
+# --- Idlebrain ---------------------------------------------------------------
+
+_IB_LISTINGS = [
+    "https://www.idlebrain.com/news/functions/index.html",
+    "https://www.idlebrain.com/news/index.html",
+]
+
+
+def _ib_name_in(text, qtokens):
+    toks = [_web_collapse(t) for t in _web_norm_tokens(text)]
+    q = [_web_collapse(t) for t in qtokens]
+    if not q:
+        return False
+    for i in range(0, len(toks) - len(q) + 1):
+        if toks[i:i + len(q)] == q:
+            return True
+    if len(q) > 1 and "".join(q) in "".join(toks):
+        return True
+    return False
+
+
+def _ib_event_images(page_url):
+    try:
+        text, final = web_get_text(page_url)
+    except WebFetchError:
+        return []
+    out = []
+    for m in re.finditer(r'<img[^>]+src=[\'"]([^\'"]+)[\'"]', text, re.I):
+        src = m.group(1).strip()
+        if src.startswith("th_"):
+            src = src[3:]
+        else:
+            src = src.replace("/th_", "/", 1)
+        u = _web_abs(final, src)
+        if _web_is_junk_url(u):
+            continue
+        if "idlebrain" not in (urllib.parse.urlparse(u).hostname or ""):
+            continue
+        if u not in out:
+            out.append(u)
+    return out
+
+
+def fetch_idlebrain(query, cap):
+    qtokens = _web_norm_tokens(query)
+    candidates = []
+    listing_errors = 0
+    for listing in _IB_LISTINGS:
+        try:
+            text, final = web_get_text(listing, timeout=30)
+        except WebFetchError:
+            listing_errors += 1
+            continue
+        for m in re.finditer(r'<a[^>]*href=[\'"]([^\'"]+)[\'"][^>]*>(.*?)</a>', text, re.I | re.S):
+            href = m.group(1).strip()
+            label = _html_entities.unescape(re.sub(r"<[^>]+>", "", m.group(2))).strip()
+            if not re.search(r"\.html?$", href, re.I):
+                continue
+            # news/index.html links are written relative to the site root.
+            if listing.endswith("/news/index.html") and not href.startswith(("http", "/", "..")):
+                u = _web_abs("https://www.idlebrain.com/", href)
+            else:
+                u = _web_abs(final, href)
+            if "idlebrain.com" not in u:
+                continue
+            path = urllib.parse.urlparse(u).path
+            if _ib_name_in(label + " " + path.replace("/", " ").replace("-", " "), qtokens):
+                if u not in [c[0] for c in candidates]:
+                    candidates.append((u, label))
+    if not candidates:
+        if listing_errors == len(_IB_LISTINGS):
+            raise WebFetchError("Could not load Idlebrain listing pages")
+        return [], f"No Idlebrain gallery pages mention “{query}”"
+    # Prefer pages whose URL names the actress, then the rest.
+    joined = "".join(qtokens)
+    candidates.sort(key=lambda c: 0 if joined in urllib.parse.urlparse(c[0]).path.lower().replace("-", "") else 1)
+    pages = candidates[:14]
+    results = _web_parallel(lambda c: _ib_event_images(c[0]), pages, workers=8, timeout=70)
+    lists = []
+    dead = 0
+    for c, imgs in zip(pages, results):
+        if imgs:
+            lists.append((c, imgs))
+        else:
+            dead += 1
+    out = []
+    idx = 0
+    while any(idx < len(g) for _, g in lists) and len(out) < cap * 3:
+        for c, g in lists:
+            if idx < len(g):
+                out.append({"url": g[idx], "page": c[0], "title": c[1]})
+        idx += 1
+    note = f"{len(lists)} gallery page(s) matched"
+    if dead:
+        note += f", {dead} unavailable"
+    return out, note
+
+
+# --- Gethu Cinema ------------------------------------------------------------
+
+def _gc_person_from_title(title):
+    t = _html_entities.unescape(title or "").strip()
+    t = re.sub(r"^(actress|actor|heroine|model)\s+", "", t, flags=re.I)
+    t = re.split(r"\s+(?:HD|Most|Top|Latest|Instagram|Photos|Hot|Stills|Images|Wallpapers|New)\b", t, maxsplit=1)[0]
+    t = re.sub(r"(?:'s|’s)$", "", t.strip())
+    return t.strip()
+
+
+def _gc_post_images(post_url):
+    try:
+        text, final = web_get_text(post_url)
+    except WebFetchError:
+        return []
+    out = []
+    for m in re.finditer(r"<img[^>]+>", text, re.I):
+        tag = m.group(0)
+        if "tdb-logo" in tag:
+            continue
+        u = None
+        mo = re.search(r'data-orig-file=[\'"]([^\'"]+)', tag)
+        if mo:
+            u = mo.group(1)
+        elif "wp-image-" in tag or "size-full" in tag or "size-large" in tag:
+            ms = re.search(r'\ssrc=[\'"]([^\'"]+)', tag)
+            if ms:
+                u = ms.group(1)
+        if not u:
+            continue
+        u = _web_abs(final, u)
+        u = re.sub(r"-\d{2,4}x\d{2,4}(?=\.(?:jpe?g|png|webp)$)", "", u, flags=re.I)
+        if "/wp-content/uploads/" not in u or _web_is_junk_url(u):
+            continue
+        if u not in out:
+            out.append(u)
+    return out
+
+
+def fetch_gethucinema(query, cap):
+    qtokens = _web_norm_tokens(query)
+    api = "https://www.gethucinema.com/wp-json/wp/v2/search?per_page=100&search=" + urllib.parse.quote_plus(query)
+    text, _ = web_get_text(api, timeout=40)
+    try:
+        data = json.loads(text)
+    except Exception:
+        raise WebFetchError("Gethu Cinema search returned an unexpected response")
+    posts = []
+    for item in data if isinstance(data, list) else []:
+        title = item.get("title") or ""
+        url = item.get("url") or ""
+        if not url or "wishes" in url.lower():
+            continue
+        person = _gc_person_from_title(title)
+        if _web_tokens_match(qtokens, _web_norm_tokens(person)) and url not in [p[0] for p in posts]:
+            posts.append((url, _html_entities.unescape(title)))
+    if not posts:
+        return [], f"No Gethu Cinema gallery posts matched “{query}”"
+    pages = posts[:8]
+    results = _web_parallel(lambda p: _gc_post_images(p[0]), pages, workers=6, timeout=70)
+    lists = [(p, imgs) for p, imgs in zip(pages, results) if imgs]
+    out = []
+    idx = 0
+    while any(idx < len(g) for _, g in lists) and len(out) < cap * 3:
+        for p, g in lists:
+            if idx < len(g):
+                out.append({"url": g[idx], "page": p[0], "title": p[1]})
+        idx += 1
+    return out, f"{len(posts)} gallery post(s) matched"
+
+
+WEB_FETCHERS = {
+    "bollywoodhungama": fetch_bollywoodhungama,
+    "ragalahari": fetch_ragalahari,
+    "idlebrain": fetch_idlebrain,
+    "gethucinema": fetch_gethucinema,
+}
+
+
+def _web_probe_image(url):
+    """Download an image and return (data, kind, dims) or None if unusable."""
+    try:
+        data, _ctype, _ = web_http_get(url, timeout=25, accept="image/avif,image/webp,image/*,*/*;q=0.8")
+    except WebFetchError:
+        return None
+    kind = _web_image_kind(data)
+    if not kind or kind == "gif":
+        return None
+    return data, kind, _web_image_dims(data)
+
+
+def web_photos_search(query, sources=None, limit=WEB_DEFAULT_LIMIT):
+    query = (query or "").strip()
+    if not query:
+        raise ValueError("Search text is empty")
+    sources = [s for s in (sources or WEB_SOURCE_IDS) if s in WEB_FETCHERS]
+    if not sources:
+        sources = list(WEB_SOURCE_IDS)
+    sources = [s for s in WEB_SOURCE_IDS if s in sources]
+    try:
+        limit = int(limit or WEB_DEFAULT_LIMIT)
+    except (TypeError, ValueError):
+        limit = WEB_DEFAULT_LIMIT
+    limit = max(1, min(WEB_MAX_LIMIT, limit))
+    per_source_cap = limit if len(sources) == 1 else max(1, min(15, max(12, -(-limit // len(sources)) + 4)))
+
+    status = {}
+    raw = {}
+
+    def run(src):
+        t0 = time.time()
+        try:
+            items, note = WEB_FETCHERS[src](query, per_source_cap)
+            return src, items, note, None, time.time() - t0
+        except WebFetchError as e:
+            return src, [], "", e, time.time() - t0
+        except Exception as e:
+            return src, [], "", WebFetchError(f"{type(e).__name__}: {e}"), time.time() - t0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(sources)) as ex:
+        for src, items, note, err, dt in ex.map(run, sources):
+            raw[src] = items
+            if err is not None:
+                status[src] = {"status": "blocked" if getattr(err, "blocked", False) else "error",
+                               "message": str(err), "found": 0, "seconds": round(dt, 1)}
+            else:
+                status[src] = {"status": "ok" if items else "empty", "message": note,
+                               "found": len(items), "seconds": round(dt, 1)}
+
+    seen = set()
+    queues = {}
+    for src in sources:
+        q = []
+        for it in raw.get(src, []):
+            u = it["url"]
+            if _web_is_junk_url(u):
+                continue
+            k = _web_dedupe_key(u)
+            if k in seen:
+                continue
+            seen.add(k)
+            q.append(it)
+        queues[src] = q
+
+    accepted = {src: [] for src in sources}
+    rejected = {src: 0 for src in sources}
+    positions = {src: 0 for src in sources}
+    probe_budget = limit * 3
+    probed = 0
+
+    def total_accepted():
+        return sum(len(v) for v in accepted.values())
+
+    while total_accepted() < limit and probed < probe_budget:
+        batch = []
+        while len(batch) < 12:
+            progressed = False
+            for src in sources:
+                pending = sum(1 for b in batch if b[0] == src)
+                if len(accepted[src]) + pending >= per_source_cap:
+                    continue
+                if positions[src] < len(queues[src]):
+                    batch.append((src, queues[src][positions[src]]))
+                    positions[src] += 1
+                    progressed = True
+                    if len(batch) >= 12:
+                        break
+            if not progressed:
+                break
+        if not batch:
+            break
+        probed += len(batch)
+        results = _web_parallel(lambda b: _web_probe_image(b[1]["url"]), batch, workers=10, timeout=60)
+        for (src, it), res in zip(batch, results):
+            if not res:
+                rejected[src] += 1
+                continue
+            data, kind, dims = res
+            w, h = dims if dims else (0, 0)
+            if len(data) < WEB_MIN_IMPORT_BYTES or (dims and max(w, h) < WEB_MIN_SIDE):
+                rejected[src] += 1
+                continue
+            if len(accepted[src]) >= per_source_cap:
+                continue
+            accepted[src].append({
+                "url": it["url"],
+                "source": src,
+                "source_label": WEB_SOURCE_LABELS[src],
+                "source_short": WEB_SOURCE_SHORT[src],
+                "page": it.get("page") or "",
+                "title": it.get("title") or "",
+                "width": w,
+                "height": h,
+                "bytes": len(data),
+                "kind": kind,
+            })
+
+    # If some sources came up short, top up from sources that still have unprobed candidates.
+    topup_rounds = 0
+    while total_accepted() < limit and probed < probe_budget and topup_rounds < 12:
+        batch = []
+        for src in sources:
+            while positions[src] < len(queues[src]) and len(batch) < 12:
+                batch.append((src, queues[src][positions[src]]))
+                positions[src] += 1
+                if len(batch) >= 4 and len(sources) > 1:
+                    break
+            if len(batch) >= 12:
+                break
+        if not batch:
+            break
+        probed += len(batch)
+        topup_rounds += 1
+        results = _web_parallel(lambda b: _web_probe_image(b[1]["url"]), batch, workers=10, timeout=60)
+        for (src, it), res in zip(batch, results):
+            if total_accepted() >= limit:
+                break
+            if not res:
+                rejected[src] += 1
+                continue
+            data, kind, dims = res
+            w, h = dims if dims else (0, 0)
+            if len(data) < WEB_MIN_IMPORT_BYTES or (dims and max(w, h) < WEB_MIN_SIDE):
+                rejected[src] += 1
+                continue
+            accepted[src].append({
+                "url": it["url"],
+                "source": src,
+                "source_label": WEB_SOURCE_LABELS[src],
+                "source_short": WEB_SOURCE_SHORT[src],
+                "page": it.get("page") or "",
+                "title": it.get("title") or "",
+                "width": w,
+                "height": h,
+                "bytes": len(data),
+                "kind": kind,
+            })
+
+    photos = []
+    idx = 0
+    while len(photos) < limit and any(idx < len(accepted[s]) for s in sources):
+        for src in sources:
+            if idx < len(accepted[src]) and len(photos) < limit:
+                p = dict(accepted[src][idx])
+                p["proxy_url"] = "/api/web-photos/proxy?url=" + urllib.parse.quote(p["url"], safe="")
+                photos.append(p)
+        idx += 1
+    for src in sources:
+        status[src]["count"] = sum(1 for p in photos if p["source"] == src)
+        status[src]["filtered"] = rejected[src]
+        status[src]["label"] = WEB_SOURCE_LABELS[src]
+        status[src]["short"] = WEB_SOURCE_SHORT[src]
+    return {"query": query, "limit": limit, "photos": photos, "count": len(photos), "sources": status}
+
+
+def web_photos_proxy(url):
+    """Fetch an image for in-browser preview. Returns (data, content_type)."""
+    if not url or not web_url_is_safe(url):
+        raise WebFetchError("URL is not allowed (only public http/https addresses)", blocked=True)
+    key = hashlib.sha1(url.encode("utf-8")).hexdigest()
+    os.makedirs(WEB_CACHE_DIR, exist_ok=True)
+    cpath = os.path.join(WEB_CACHE_DIR, key)
+    mpath = cpath + ".type"
+    if os.path.isfile(cpath) and time.time() - os.path.getmtime(cpath) < 6 * 3600:
+        try:
+            data = pathlib.Path(cpath).read_bytes()
+            ctype = pathlib.Path(mpath).read_text().strip() if os.path.isfile(mpath) else ""
+            return data, ctype or "image/jpeg"
+        except Exception:
+            pass
+    data, _ctype, _ = web_http_get(url, timeout=25, accept="image/avif,image/webp,image/*,*/*;q=0.8")
+    kind = _web_image_kind(data)
+    if not kind:
+        raise WebFetchError("Not an image")
+    ctype = {"jpg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp"}[kind]
+    try:
+        pathlib.Path(cpath).write_bytes(data)
+        pathlib.Path(mpath).write_text(ctype)
+    except Exception:
+        pass
+    return data, ctype
+
+
+def _ap_import_files_to_album(album_name, paths):
+    """Import files into an Apple Photos album (creating it if missing) via osascript.
+
+    Photos copies the files into its library, so the temp files can be removed afterwards.
+    """
+    script = '''
+on run argv
+    set albumName to item 1 of argv
+    set fileList to {}
+    repeat with i from 2 to count of argv
+        set end of fileList to (POSIX file (item i of argv) as alias)
+    end repeat
+    tell application "Photos"
+        if not (exists album albumName) then
+            make new album named albumName
+        end if
+        set targetAlbum to album albumName
+        set importedItems to import fileList into targetAlbum skip check duplicates false
+        return count of importedItems
+    end tell
+end run
+'''
+    res = subprocess.run(["osascript", "-", album_name] + list(paths), input=script,
+                         capture_output=True, text=True, timeout=600)
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or "Apple Photos import failed").strip())
+    try:
+        return int(res.stdout.strip())
+    except ValueError:
+        return len(paths)
+
+
+def web_photos_import(album, urls, dry_run=False):
+    album = (album or "").strip()
+    if not album:
+        raise ValueError("Album name is empty")
+    if len(album) > 200 or '"' in album or "\\" in album:
+        raise ValueError("Album name contains unsupported characters")
+    urls = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip()]
+    if not urls:
+        raise ValueError("No photos selected")
+    if len(urls) > 100:
+        raise ValueError("Too many photos selected (max 100)")
+    tmpdir = tempfile.mkdtemp(prefix="story-gallery-web-import-")
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", album).strip("-") or "web"
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    failed = []
+    files = []
+    seen = set()
+    try:
+        def dl(pair):
+            i, u = pair
+            if not web_url_is_safe(u):
+                return i, u, None, "URL is not allowed"
+            res = _web_probe_image(u)
+            if not res:
+                return i, u, None, "Could not download a valid image"
+            data, kind, dims = res
+            if len(data) < WEB_MIN_IMPORT_BYTES:
+                return i, u, None, f"Image too small ({len(data) // 1024} KB)"
+            if dims and max(dims) < WEB_MIN_SIDE:
+                return i, u, None, f"Image resolution too low ({dims[0]}x{dims[1]})"
+            digest = hashlib.sha1(data).hexdigest()
+            path = os.path.join(tmpdir, f"{slug}-web-{stamp}-{i + 1:02d}.{kind}")
+            pathlib.Path(path).write_bytes(data)
+            return i, u, (path, digest), None
+
+        results = _web_parallel(dl, list(enumerate(urls)), workers=8, timeout=240)
+        for i, r in enumerate(results):
+            if r is None:
+                failed.append({"url": urls[i], "error": "Download timed out"})
+                continue
+            _i, u, ok, err = r
+            if not ok:
+                failed.append({"url": u, "error": err})
+                continue
+            path, digest = ok
+            if digest in seen:
+                failed.append({"url": u, "error": "Duplicate image skipped"})
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                continue
+            seen.add(digest)
+            files.append(path)
+        files.sort()
+        imported = 0
+        if files and not dry_run:
+            imported = _ap_import_files_to_album(album, files)
+            # Drop cached album exports so the Apple Photos tab shows the new photos.
+            safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", album).strip("_") or "album"
+            album_dir = os.path.join(AP_CACHE_DIR, safe_slug)
+            if os.path.isdir(album_dir):
+                shutil.rmtree(album_dir, ignore_errors=True)
+        return {
+            "ok": True,
+            "album": album,
+            "requested": len(urls),
+            "downloaded": len(files),
+            "imported": imported,
+            "dry_run": bool(dry_run),
+            "failed": failed,
+            "files": [os.path.basename(f) for f in files] if dry_run else [],
+        }
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# --- Downloads -> Apple Photos ------------------------------------------------
+DOWNLOADS_IMAGE_EXTS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+                        ".webp": "image/webp", ".heic": "image/heic", ".gif": "image/gif"}
+DOWNLOADS_PREVIEW_DIR = os.path.join(tempfile.gettempdir(), "story-gallery-downloads-preview")
+
+
+def downloads_root():
+    return os.path.realpath(os.path.expanduser("~/Downloads"))
+
+
+def _downloads_resolve(rel, want_dir=False):
+    """Resolve a relative path strictly inside ~/Downloads. Returns real path or None."""
+    root = downloads_root()
+    if rel is None:
+        rel = ""
+    rel = str(rel).replace("\\", "/")
+    if "\x00" in rel:
+        return None
+    if rel.startswith("/") or rel.startswith("~"):
+        return None
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if any(p == ".." or p.startswith(".") for p in parts):
+        return None
+    candidate = os.path.realpath(os.path.join(root, *parts)) if parts else root
+    if candidate != root and not candidate.startswith(root + os.sep):
+        return None
+    if want_dir:
+        return candidate if os.path.isdir(candidate) else None
+    return candidate if os.path.isfile(candidate) else None
+
+
+def _downloads_is_image(name):
+    return os.path.splitext(name)[1].lower() in DOWNLOADS_IMAGE_EXTS
+
+
+def downloads_list_images(folder="all", sort="newest"):
+    root = downloads_root()
+    folder = (folder or "all").strip()
+    sort = (sort or "newest").strip().lower()
+    if sort not in ("newest", "oldest", "name", "size"):
+        sort = "newest"
+    images = []
+    folder_counts = {}
+    root_count = 0
+    if os.path.isdir(root):
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d))]
+            for fn in filenames:
+                if fn.startswith(".") or not _downloads_is_image(fn):
+                    continue
+                full = os.path.join(dirpath, fn)
+                real = os.path.realpath(full)
+                if not (real == root or real.startswith(root + os.sep)) or not os.path.isfile(real):
+                    continue
+                try:
+                    st = os.stat(real)
+                except OSError:
+                    continue
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                fdir = os.path.dirname(rel)
+                images.append({
+                    "rel_path": rel,
+                    "name": fn,
+                    "folder": fdir,
+                    "size": st.st_size,
+                    "mtime": int(st.st_mtime),
+                    "ext": os.path.splitext(fn)[1].lower().lstrip("."),
+                    "url": "/api/downloads/file?path=" + urllib.parse.quote(rel, safe=""),
+                })
+                if fdir:
+                    # count the folder and each of its ancestors
+                    parts = fdir.split("/")
+                    for i in range(1, len(parts) + 1):
+                        key = "/".join(parts[:i])
+                        folder_counts[key] = folder_counts.get(key, 0) + 1
+                else:
+                    root_count += 1
+
+    total = len(images)
+    if folder in ("", "all"):
+        selected = images
+    elif folder == "root":
+        selected = [im for im in images if not im["folder"]]
+    else:
+        norm = folder.strip("/")
+        if _downloads_resolve(norm, want_dir=True) is None and norm not in folder_counts:
+            raise ValueError("Folder is not inside Downloads")
+        selected = [im for im in images if im["folder"] == norm or im["folder"].startswith(norm + "/")]
+
+    if sort == "newest":
+        selected.sort(key=lambda im: (-im["mtime"], im["name"].lower()))
+    elif sort == "oldest":
+        selected.sort(key=lambda im: (im["mtime"], im["name"].lower()))
+    elif sort == "name":
+        selected.sort(key=lambda im: im["name"].lower())
+    elif sort == "size":
+        selected.sort(key=lambda im: (-im["size"], im["name"].lower()))
+
+    folders = [{"id": "all", "label": "All folders", "count": total},
+               {"id": "root", "label": "Downloads (root)", "count": root_count}]
+    for key in sorted(folder_counts, key=lambda k: k.lower()):
+        folders.append({"id": key, "label": key, "count": folder_counts[key]})
+    return {"folder": folder or "all", "sort": sort, "images": selected, "count": len(selected),
+            "total": total, "folders": folders, "exists": os.path.isdir(root)}
+
+
+def downloads_file(rel, preview=False):
+    path = _downloads_resolve(rel)
+    if not path or not _downloads_is_image(path):
+        return None
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".heic" and preview:
+        # Browsers can't show HEIC; convert a cached JPEG preview with macOS sips.
+        try:
+            st = os.stat(path)
+            key = hashlib.sha1(("%s|%s|%s" % (path, st.st_mtime, st.st_size)).encode("utf-8")).hexdigest()
+            os.makedirs(DOWNLOADS_PREVIEW_DIR, exist_ok=True)
+            out = os.path.join(DOWNLOADS_PREVIEW_DIR, key + ".jpg")
+            if not os.path.isfile(out):
+                tmp = out + ".tmp.jpg"
+                res = subprocess.run(["/usr/bin/sips", "-s", "format", "jpeg", "-Z", "1200", path, "--out", tmp],
+                                     capture_output=True, timeout=60)
+                if res.returncode == 0 and os.path.isfile(tmp):
+                    os.replace(tmp, out)
+            if os.path.isfile(out):
+                return out, "image/jpeg"
+        except Exception:
+            pass
+    return path, DOWNLOADS_IMAGE_EXTS[ext]
+
+
+def _move_to_trash(path):
+    trash = os.path.expanduser("~/.Trash")
+    os.makedirs(trash, exist_ok=True)
+    base = os.path.basename(path)
+    stem, ext = os.path.splitext(base)
+    dest = os.path.join(trash, base)
+    n = 0
+    while os.path.exists(dest):
+        n += 1
+        suffix = time.strftime("%Y%m%d-%H%M%S") + ("" if n == 1 else "-%d" % n)
+        dest = os.path.join(trash, "%s %s%s" % (stem, suffix, ext))
+    shutil.move(path, dest)
+    return dest
+
+
+def downloads_import(album, paths, move_to_trash=False, dry_run=False):
+    album = (album or "").strip()
+    if not album:
+        raise ValueError("Album name is empty")
+    if len(album) > 200 or '"' in album or "\\" in album:
+        raise ValueError("Album name contains unsupported characters")
+    paths = [p for p in (paths or []) if isinstance(p, str) and p.strip()]
+    if not paths:
+        raise ValueError("No photos selected")
+    if len(paths) > 500:
+        raise ValueError("Too many photos selected (max 500)")
+    failed = []
+    valid = []
+    seen = set()
+    for rel in paths:
+        full = _downloads_resolve(rel)
+        if not full or not _downloads_is_image(full):
+            failed.append({"path": rel, "error": "Not an image inside Downloads"})
+            continue
+        if full in seen:
+            continue
+        seen.add(full)
+        valid.append((rel, full))
+
+    imported = 0
+    trashed = 0
+    trash_failed = []
+    if valid and not dry_run:
+        imported = _ap_import_files_to_album(album, [f for _, f in valid])
+        safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", album).strip("_") or "album"
+        album_dir = os.path.join(AP_CACHE_DIR, safe_slug)
+        if os.path.isdir(album_dir):
+            shutil.rmtree(album_dir, ignore_errors=True)
+        if move_to_trash and imported:
+            for rel, full in valid:
+                try:
+                    _move_to_trash(full)
+                    trashed += 1
+                except Exception as e:
+                    trash_failed.append({"path": rel, "error": "Could not move to Trash: %s" % e})
+    return {
+        "ok": True,
+        "album": album,
+        "requested": len(paths),
+        "valid": len(valid),
+        "imported": imported,
+        "would_import": len(valid) if dry_run else imported,
+        "failed": failed,
+        "move_to_trash": bool(move_to_trash),
+        "trashed": trashed,
+        "trash_failed": trash_failed,
+        "dry_run": bool(dry_run),
+    }
+
+
+def downloads_trash(paths, dry_run=False):
+    """Move selected Downloads images to ~/.Trash without importing them anywhere."""
+    if not isinstance(paths, list):
+        raise ValueError("paths must be a list")
+    paths = [p for p in paths if isinstance(p, str) and p.strip()]
+    if not paths:
+        raise ValueError("No photos selected")
+    if len(paths) > 500:
+        raise ValueError("Too many photos selected (max 500)")
+    failed = []
+    valid = []
+    seen = set()
+    for rel in paths:
+        full = _downloads_resolve(rel)
+        if not full or not _downloads_is_image(full):
+            failed.append({"path": rel, "error": "Not an image inside Downloads"})
+            continue
+        if full in seen:
+            continue
+        seen.add(full)
+        valid.append((rel, full))
+    if dry_run:
+        return {"ok": True, "dry_run": True, "requested": len(paths), "would_trash": len(valid),
+                "trashed": 0, "failed": failed}
+    trashed_paths = []
+    for rel, full in valid:
+        try:
+            _move_to_trash(full)
+            trashed_paths.append(rel)
+        except Exception as e:
+            failed.append({"path": rel, "error": "Could not move to Trash: %s" % e})
+    return {"ok": True, "dry_run": False, "requested": len(paths), "trashed": len(trashed_paths),
+            "failed": failed, "trashed_paths": trashed_paths}
+
+
 class GalleryHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1955,6 +3182,59 @@ class GalleryHandler(BaseHTTPRequestHandler):
             abs_p = os.path.abspath(decoded)
             return self.serve_file(abs_p)
 
+        if path == "/api/downloads/images":
+            qs = urllib.parse.parse_qs(parsed.query)
+            try:
+                return self.send_json(downloads_list_images((qs.get("folder") or ["all"])[0], (qs.get("sort") or ["newest"])[0]))
+            except ValueError as e:
+                return self.send_json({"error": str(e)}, status=400)
+
+        if path == "/api/downloads/file":
+            qs = urllib.parse.parse_qs(parsed.query)
+            res = downloads_file((qs.get("path") or [""])[0], preview=(qs.get("preview") or ["1"])[0] != "0")
+            if not res:
+                return self.send_json({"error": "File is not an image inside Downloads"}, status=404 if not (qs.get("path") or [""])[0] else 403)
+            fpath, ctype = res
+            try:
+                with open(fpath, "rb") as f:
+                    data = f.read()
+            except OSError:
+                return self.send_error(HTTPStatus.NOT_FOUND)
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "private, max-age=600")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+
+        if path == "/api/web-photos/sources":
+            return self.send_json({"sources": [{"id": s[0], "label": s[1], "short": s[2]} for s in WEB_SOURCES]})
+
+        if path == "/api/web-photos/proxy":
+            qs = urllib.parse.parse_qs(parsed.query)
+            url = (qs.get("url") or [""])[0]
+            try:
+                data, ctype = web_photos_proxy(url)
+            except WebFetchError as e:
+                return self.send_json({"error": str(e)}, status=403 if e.blocked else 502)
+            except Exception as e:
+                return self.send_json({"error": str(e)}, status=502)
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "private, max-age=3600")
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+
         if path == "/api/apple-photos/albums":
             return self.send_json({"albums": list_apple_photos_albums()})
 
@@ -1986,6 +3266,62 @@ class GalleryHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if path == "/api/web-photos/search":
+            try:
+                body = self.read_json_body()
+            except Exception:
+                body = {}
+            try:
+                res = web_photos_search(body.get("query", ""), body.get("sources"), body.get("limit", WEB_DEFAULT_LIMIT))
+                return self.send_json(res)
+            except ValueError as e:
+                return self.send_json({"error": str(e)}, status=400)
+            except Exception as e:
+                return self.send_json({"error": f"Web search failed: {e}"}, status=500)
+
+        if path == "/api/web-photos/import":
+            try:
+                body = self.read_json_body()
+            except Exception:
+                body = {}
+            try:
+                res = web_photos_import(body.get("album", ""), body.get("urls") or [], dry_run=bool(body.get("dry_run")))
+                return self.send_json(res)
+            except ValueError as e:
+                return self.send_json({"error": str(e)}, status=400)
+            except Exception as e:
+                return self.send_json({"error": f"Import failed: {e}"}, status=500)
+
+        if path == "/api/downloads/import":
+            try:
+                body = self.read_json_body()
+            except Exception:
+                body = {}
+            try:
+                res = downloads_import(body.get("album", ""), body.get("paths") or [],
+                                       move_to_trash=body.get("move_to_trash") is True,
+                                       dry_run=bool(body.get("dry_run")))
+                return self.send_json(res)
+            except ValueError as e:
+                return self.send_json({"error": str(e)}, status=400)
+            except Exception as e:
+                return self.send_json({"error": f"Import failed: {e}"}, status=500)
+
+        if path == "/api/downloads/trash":
+            try:
+                body = self.read_json_body()
+            except Exception:
+                body = {}
+            try:
+                if not isinstance(body, dict):
+                    raise ValueError("Invalid request")
+                res = downloads_trash(body.get("paths"), dry_run=body.get("dry_run") is True)
+                return self.send_json(res)
+            except ValueError as e:
+                return self.send_json({"error": str(e)}, status=400)
+            except Exception as e:
+                return self.send_json({"error": f"Move to Trash failed: {e}"}, status=500)
 
         if path == "/api/sync-library":
             added = sync_story.scan_library()
