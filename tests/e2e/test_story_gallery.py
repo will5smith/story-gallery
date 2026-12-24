@@ -1217,15 +1217,19 @@ def test_homepage_size_pill_sits_with_right_toolbar_controls(page, base_url):
         pill = page.locator("#homeCardSizeGroup").bounding_box()
         left = page.locator(".toolbar-left").bounding_box()
         search = page.locator(".toolbar-right .search-wrap").bounding_box()
+        add_btn = page.locator("#addStoryBtn").bounding_box()
         gap_to_right = search["x"] - (pill["x"] + pill["width"])
         gap_to_left = pill["x"] - (left["x"] + left["width"])
-        # The pill sits directly beside the right-hand controls (toolbar gap is 14px),
-        # not floating in the middle between the title and the search box.
-        assert 0 <= gap_to_right <= 20, (width, gap_to_right)
-        # When the toolbar has spare room the pill is pushed away from the title;
-        # at narrower widths the controls fill the row, so only check it hugs the right group.
+        # The pill stays with the right-hand controls, not floating in the middle
+        # between the title and the search box. At 1280 the section switch needs
+        # the extra row, so the pill may sit above the search box.
         if width >= 1440:
+            assert 0 <= gap_to_right <= 20, (width, gap_to_right)
             assert gap_to_left > gap_to_right, (width, gap_to_left, gap_to_right)
+        else:
+            assert pill["x"] + pill["width"] <= width + 1, (width, pill)
+            assert search["x"] >= 0 and search["x"] + search["width"] <= width + 1, (width, search)
+        assert add_btn["x"] + add_btn["width"] <= width + 1, (width, add_btn)
     assert page.errors == []
 
 
@@ -1590,6 +1594,11 @@ def test_story_panel_has_only_two_tabs_and_homepage_has_three_sections(page, bas
     expect(page.locator("#sectionStoriesBtn")).to_have_class(re.compile(r"\bactive\b"))
     expect(page.locator("#galleryWrap")).to_be_visible()
     expect(page.locator(CARDS)).to_have_count(len(ACTIVE_ACTRESSES))
+    page.set_viewport_size({"width": 1280, "height": 800})
+    add_btn = page.locator("#addStoryBtn")
+    expect(add_btn).to_be_visible()
+    add_box = add_btn.bounding_box()
+    assert add_box and add_box["x"] + add_box["width"] <= 1280 + 1, add_box
 
     open_story(page, "fx-kavya")
     page.locator("#readerPhotosPanelBtn").click()
@@ -1602,10 +1611,33 @@ def test_story_panel_has_only_two_tabs_and_homepage_has_three_sections(page, bas
     assert not page.errors, page.errors
 
 
+def test_homepage_section_switch_stays_reachable_on_mobile(page, base_url):
+    page.set_viewport_size({"width": 390, "height": 844})
+    open_home(page, base_url)
+    switch = page.locator("#sectionSwitch")
+    expect(switch).to_be_visible()
+    box = switch.bounding_box()
+    assert box and box["width"] > 80 and box["height"] > 16, box
+    page.locator("#sectionActressesBtn").click()
+    expect(page.locator("#actressesWrap")).to_be_visible()
+    expect(page).to_have_url(re.compile(r"#section=actresses$"))
+    page.locator("#sectionPhotosBtn").click()
+    expect(page.locator("#photosWrap")).to_be_visible()
+    expect(page).to_have_url(re.compile(r"#section=photos"))
+    page.locator("#sectionStoriesBtn").click()
+    expect(page.locator("#galleryWrap")).to_be_visible()
+    add_btn = page.locator("#addStoryBtn")
+    expect(add_btn).to_be_visible()
+    add_box = add_btn.bounding_box()
+    assert add_box and add_box["x"] + add_box["width"] <= 390 + 1, add_box
+
+
 def test_actresses_section_groups_filters_and_jumps_to_find_web(page, base_url):
     album_calls = []
     mock_apple_photos(page, ["Kavya", "Ananya"], 3, album_calls)
     open_home(page, base_url)
+    story_name_style = "el => { const s = getComputedStyle(el); return [s.fontFamily, s.fontSize, s.fontWeight, s.color, s.textAlign]; }"
+    expected_font = page.locator("#photoGrid .card-hover-story-name").first.evaluate(story_name_style)
     page.locator("#sectionActressesBtn").click()
     expect(page.locator("#actressesWrap")).to_be_visible()
     expect(page.locator("#galleryWrap")).to_be_hidden()
@@ -1621,23 +1653,29 @@ def test_actresses_section_groups_filters_and_jumps_to_find_web(page, base_url):
     page.mouse.move(0, 0)
     expect(kavya.locator(".actress-card-info")).to_have_count(0)
     expect(kavya.locator(".actress-card-badge")).to_have_count(0)
-    assert kavya.locator(":scope > *").count() == 1  # only the photo frame, no caption below
+    assert kavya.locator(":scope > *").count() == 2  # photo frame plus the name below
     assert not kavya.get_attribute("title")
     layer = kavya.locator(".card-hover-layer")
+    below_name = kavya.locator(".card-hover-story-name")
     assert float(layer.evaluate("el => getComputedStyle(el).opacity")) == 0
+    expect(below_name).to_have_css("opacity", "0")
     kavya.hover()
     expect(layer).to_have_css("opacity", "1")
+    expect(below_name).to_have_css("opacity", "1")
     name = kavya.locator(".actress-hover-name")
     story_count = kavya.locator(".actress-story-count")
     photo_count = kavya.locator(".actress-photo-count")
     expect(name).to_be_visible()
     expect(name).to_have_text("Kavya")
+    expect(below_name).to_be_visible()
+    expect(below_name).to_have_text("Kavya")
     expect(story_count).to_be_visible()
     expect(story_count).to_have_text("1 story")
     expect(photo_count).to_be_visible()
     expect(photo_count).to_have_text(re.compile(r"^\d+ photos?$"))
     frame = kavya.locator(".photo-media").bounding_box()
     nb, sb, pb = name.bounding_box(), story_count.bounding_box(), photo_count.bounding_box()
+    below_box = below_name.bounding_box()
     mid_x = frame["x"] + frame["width"] / 2
     mid_y = frame["y"] + frame["height"] / 2
     # Name bottom-left, story count bottom-right, photo count top-left.
@@ -1645,6 +1683,9 @@ def test_actresses_section_groups_filters_and_jumps_to_find_web(page, base_url):
     assert sb["x"] >= mid_x and sb["y"] > mid_y, (sb, frame)
     assert pb["x"] < mid_x and pb["y"] < mid_y, (pb, frame)
     assert nb["x"] + nb["width"] <= sb["x"] + 1
+    # Actress name below the card uses the same font as story names.
+    assert below_box["y"] >= frame["y"] + frame["height"] - 1
+    assert below_name.evaluate(story_name_style) == expected_font
     # Same badge look as the story cards' photo count pill.
     badge_style = "el => { const s = getComputedStyle(el); return [s.borderRadius, s.color, s.fontSize, s.fontWeight]; }"
     story_badge = page.locator("#photoGrid .card-photo-count").first

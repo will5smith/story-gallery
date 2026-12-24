@@ -2246,12 +2246,14 @@
       const storyLabel = ns + (ns === 1 ? " story" : " stories");
       const photoLabel = g.photos + (g.photos === 1 ? " photo" : " photos");
       // Mirrors the story cards: photo only at rest, details on hover.
+      // The actress name also appears below the photo in the story-name style.
       return '<article class="photo-card actress-card" data-actress="' + esc(g.name) + '" tabindex="0"><div class="photo-media">' + media +
         '<div class="card-hover-layer">' +
         '<div class="card-hover-top"><span class="card-photo-count actress-photo-count">' + photoLabel + "</span></div>" +
         '<div class="card-hover-bottom"><div class="hover-meta-col"><div class="actress-hover-name">' + esc(g.name) + "</div></div>" +
         '<span class="hover-pill actress-story-count">' + storyLabel + "</span></div>" +
-        "</div></div></article>";
+        "</div></div>" +
+        '<div class="card-hover-story-name">' + esc(g.name) + "</div></article>";
     }).join("");
     grid.querySelectorAll(".actress-card").forEach((card) => {
       const open = () => {

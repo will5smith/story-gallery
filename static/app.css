@@ -148,8 +148,8 @@ html, body {
 }
 
 .toolbar {
-  height: 58px;
-  padding: 0 28px;
+  min-height: 58px;
+  padding: 8px 20px;
   background: var(--toolbar-bg);
   backdrop-filter: blur(22px);
   -webkit-backdrop-filter: blur(22px);
@@ -157,17 +157,32 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  gap: 14px;
+  flex-wrap: wrap;
+  gap: 10px 14px;
   flex-shrink: 0;
 }
 
 /* Push the center (card size pill) and right controls together to the right edge. */
 .toolbar-left { margin-right: auto; }
 
+.toolbar-end {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  min-width: 0;
+  margin-left: auto;
+}
+
 .toolbar-left, .toolbar-center, .toolbar-right {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+.toolbar-center, .toolbar-right {
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .view-title {
@@ -211,7 +226,7 @@ html, body {
 }
 
 .search-wrap input {
-  width: 200px;
+  width: min(200px, 28vw);
   padding: 6px 10px 6px 28px;
   border-radius: 8px;
   border: 1px solid var(--border);
@@ -846,7 +861,34 @@ body.privacy-locked .card-label {
   .sidebar { position: fixed; inset: 0 auto 0 0; z-index: 60; transform: translateX(-100%); transition: transform 0.2s ease; }
   .sidebar.open { transform: translateX(0); }
   .mobile-only { display: inline-flex; }
-  .toolbar-center { display: none; }
+  .toolbar {
+    height: auto;
+    min-height: 58px;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    gap: 8px;
+  }
+  .toolbar-end {
+    order: 3;
+    width: 100%;
+    margin-left: 0;
+    justify-content: flex-start;
+  }
+  .toolbar-center {
+    display: flex;
+    width: 100%;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+  .toolbar-right {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .search-wrap,
+  .search-wrap input {
+    width: 100%;
+    max-width: none;
+  }
   .form-split { grid-template-columns: 1fr; }
 }
 
@@ -1399,7 +1441,7 @@ body.privacy-locked .card-label {
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
-.panel-web-search-row { display: flex; align-items: center; gap: 8px; }
+.panel-web-search-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .panel-web-input {
   flex: 1;
   min-width: 0;
@@ -1585,6 +1627,10 @@ body.privacy-locked .card-label {
 .photos-section { display: flex; flex-direction: column; }
 .photos-section-bar { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; flex-wrap: wrap; }
 .photos-section-bar .seg-btn { padding: 5px 14px; cursor: pointer; }
+.photos-section-bar .view-sub {
+  white-space: normal;
+  min-width: 0;
+}
 .photos-section-pane {
   display: flex; flex-direction: column;
   border: 1px solid var(--border); border-radius: 14px; overflow: hidden;

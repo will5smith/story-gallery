@@ -8,7 +8,7 @@
   <link rel="icon" type="image/png" sizes="64x64" href="/static/favicon-64.png?v=5" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=5" />
   <link rel="manifest" href="/static/manifest.json" />
-  <link rel="stylesheet" href="/static/app.css?v=19" />
+  <link rel="stylesheet" href="/static/app.css?v=24" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -76,6 +76,7 @@
           <span class="view-sub" id="viewCount">0 stories</span>
         </div>
 
+        <div class="toolbar-end">
         <div class="toolbar-center">
           <div class="segmented section-switch" id="sectionSwitch" role="tablist" aria-label="Homepage section">
             <button type="button" class="seg-btn active" data-section="stories" id="sectionStoriesBtn" role="tab" aria-selected="true">Stories</button>
@@ -110,6 +111,7 @@
           <button class="pill-btn" id="privacyBtn" title="Privacy Blur / Lock (Press L)">🔒 Lock</button>
           <button class="icon-btn" id="pinSetupBtn" title="Set / Change Passcode">🔑</button>
           <button class="primary-btn" id="addStoryBtn">+ Add Story</button>
+        </div>
         </div>
       </header>
 
@@ -501,6 +503,6 @@
   <div class="toast hidden" id="toast"></div>
 
   <input type="file" id="readerAddPhotosInput" accept="image/*" multiple hidden />
-  <script src="/static/app.js?v=24"></script>
+  <script src="/static/app.js?v=26"></script>
 </body>
 </html>
