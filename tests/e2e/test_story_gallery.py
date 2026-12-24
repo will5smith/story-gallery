@@ -201,7 +201,7 @@ def test_reader_defaults_to_html_with_photos_panel_closed_and_no_bottom_strip(pa
 
     expect(page.locator("#segHtml")).to_have_class(re.compile(r"\bactive\b"))
     expect(page.locator("#readerFrame")).to_be_visible()
-    expect(page.locator("#readerPhotosView")).to_be_hidden()
+    expect(page.locator("#readerNoFileView")).to_be_hidden()
 
     # Old bottom Photo Strip and old Apple Photos modal button are gone.
     expect(page.locator("#photoStripBar")).to_have_count(0)
@@ -273,18 +273,18 @@ def test_reader_defaults_to_html_with_photos_panel_closed_and_no_bottom_strip(pa
     assert page.errors == []
 
 
-def test_photos_view_apple_photos_button_opens_panel_on_apple_tab(page, base_url):
-    album_calls = []
-    mock_apple_photos(page, ["Kavya"], 3, album_calls)
+def test_reader_format_toggle_has_only_html_and_pdf(page, base_url):
     open_home(page, base_url)
     open_story(page, "fx-kavya")
-    page.click("#segPhotos")
-    expect(page.locator("#readerPhotosView")).to_be_visible()
-    page.click("#pvApplePhotosBtn")
-    expect(page.locator("#photosPanel")).to_be_visible()
-    expect(page.locator("#panelApplePane")).to_be_visible()
-    expect(page.locator("#panelTabApple")).to_have_class(re.compile(r"\bactive\b"))
-    expect(page.locator("#panelApGrid .ap-panel-card")).to_have_count(3)
+    labels = page.locator("#formatSwitch .seg-btn").all_text_contents()
+    assert labels == ["PDF", "HTML"], labels
+    expect(page.locator("#segPhotos")).to_have_count(0)
+    expect(page.locator("#formatSwitch")).not_to_contain_text("Photos")
+    # Fixture stories are HTML-only, so the unavailable PDF option stays hidden.
+    expect(page.locator("#segHtml")).to_be_visible()
+    expect(page.locator("#segPdf")).to_be_hidden()
+    # The Photos Panel toolbar button is still there.
+    expect(page.locator("#readerPhotosPanelBtn")).to_be_visible()
     assert page.errors == []
 
 
@@ -712,16 +712,14 @@ def test_refresh_on_story_page_keeps_story_open(page, base_url):
     expect(page.locator("#readerTitle")).to_contain_text("Garden of Stars")
     assert "story=fx-meera" in page.url, page.url
 
-    # Switching the reader format is remembered across refresh too.
-    page.click("#segPhotos")
-    expect(page.locator("#readerPhotosView")).to_be_visible()
-    assert "fmt=photos" in page.url, page.url
+    # The reader format is remembered across refresh too.
+    assert "fmt=html" in page.url, page.url
     page.reload()
     expect(page.locator("#readerOverlay")).to_be_visible()
-    expect(page.locator("#readerPhotosView")).to_be_visible()
+    expect(page.locator("#segHtml")).to_have_class(re.compile(r"\bactive\b"))
+    expect(page.locator("#readerFrame")).to_have_attribute("src", re.compile(r"/story-html/fx-meera"))
 
     # Next/prev inside the reader updates the URL without adding history entries.
-    page.click("#segHtml")
     page.click("#readerNext")
     expect(page.locator("#readerOverlay")).to_be_visible()
     page.wait_for_function("() => location.hash.includes('story=') && !location.hash.includes('story=fx-meera')")
@@ -982,4 +980,487 @@ def test_homepage_legacy_zoom_slider_value_maps_to_closest_pill_stop(page, base_
     page.add_init_script("try { if (!localStorage.getItem('sg_home_card_size')) localStorage.setItem('sg-zoom', '350'); } catch (e) {}")
     open_home(page, base_url)
     expect_home_size(page, 4)  # 350px is closest to XL (330px)
+    assert page.errors == []
+
+
+# Serif layout for all HTML stories + HTML/PDF-only format toggle ---------------------
+
+def _story_html_response(page, base_url, sid):
+    resp = page.request.get(f"{base_url}/story-html/{sid}")
+    assert resp.ok, (sid, resp.status)
+    return resp.text()
+
+
+def test_every_html_story_gets_serif_reader_style(page, base_url, gallery_server):
+    import json
+    with open(gallery_server.data_file, encoding="utf-8") as f:
+        ids = [x["id"] for x in json.load(f)["stories"] if x.get("html_path")]
+    assert len(ids) >= 5, ids
+    for sid in ids:
+        html = _story_html_response(page, base_url, sid)
+        assert html.count('id="sg-serif-reader-style"') == 1, sid
+        assert "#faf9f6" in html, sid
+
+    open_home(page, base_url)
+    # A story that was never part of the earlier two-story preview.
+    open_story(page, "fx-zoya")
+    frame = page.frame_locator("#readerFrame")
+    expect(frame.locator("style#sg-serif-reader-style")).to_have_count(1)
+    bg = frame.locator("body").evaluate("el => getComputedStyle(el).backgroundColor")
+    assert bg == "rgb(250, 249, 246)", bg  # #faf9f6 warm paper
+    # Fixture stories have no .post cards, so check the served stylesheet flattens them
+    # and that a plain block inside the story renders without a card background/border.
+    served = _story_html_response(page, base_url, "fx-zoya")
+    css = served[served.index('id="sg-serif-reader-style"'):]
+    rule = re.search(r"\.post\s*\{([^}]*)\}", css).group(1)
+    for decl in ("background: transparent !important", "border: none !important", "box-shadow: none !important"):
+        assert decl in rule, rule
+    post = frame.locator("article").first
+    expect(post).to_be_attached()
+    styles = post.evaluate("el => { const c = getComputedStyle(el); return [c.backgroundColor, c.borderTopWidth, c.boxShadow]; }")
+    assert styles[0] in ("rgba(0, 0, 0, 0)", "transparent"), styles
+    assert styles[1] == "0px", styles
+    assert styles[2] == "none", styles
+    # Serving the layout is non-destructive: the HTML file on disk is untouched.
+    assert "sg-serif-reader-style" not in gallery_server.read_story_html("fx-zoya")
+    assert page.errors == []
+
+
+def test_legacy_photos_format_url_falls_back_to_html(page, base_url):
+    page.goto(base_url + "/#story=fx-meera&fmt=photos")
+    expect(page.locator("#readerOverlay")).to_be_visible()
+    expect(page.locator("#readerFrame")).to_have_attribute("src", re.compile(r"/story-html/fx-meera"))
+    expect(page.locator("#segHtml")).to_have_class(re.compile(r"\bactive\b"))
+    page.wait_for_function("() => !location.hash.includes('fmt=photos')")
+    assert "story=fx-meera" in page.url and "fmt=html" in page.url, page.url
+    expect(page.locator("#readerNoFileView")).to_be_hidden()
+    page.reload()
+    expect(page.locator("#readerFrame")).to_have_attribute("src", re.compile(r"/story-html/fx-meera"))
+    assert "fmt=photos" not in page.url, page.url
+    assert page.errors == []
+
+
+def _set_fixture_story(gallery_server, sid, **fields):
+    import json
+    with open(gallery_server.data_file, encoding="utf-8") as f:
+        db = json.load(f)
+    for x in db["stories"]:
+        if x["id"] == sid:
+            x.update(fields)
+    with open(gallery_server.data_file, "w", encoding="utf-8") as f:
+        json.dump(db, f)
+
+
+def test_legacy_photos_format_url_falls_back_to_pdf_when_no_html(page, base_url, gallery_server):
+    import os
+    pdf = os.path.join(gallery_server.root, "library", "fx-zoya.pdf")
+    with open(pdf, "wb") as f:
+        f.write(bytes.fromhex("255044462d312e340a312030206f626a3c3c2f547970652f436174616c6f672f50616765732032203020523e3e656e646f626a0a322030206f626a3c3c2f547970652f50616765732f4b6964735b33203020525d2f436f756e7420315d3e3e656e646f626a0a332030206f626a3c3c2f547970652f506167652f506172656e742032203020522f4d65646961426f785b30203020323030203230305d3e3e656e646f626a0a747261696c65723c3c2f526f6f742031203020523e3e0a2525454f460a"))
+    _set_fixture_story(gallery_server, "fx-zoya", html_path="", pdf_path=pdf)
+    page.goto(base_url + "/#story=fx-zoya&fmt=photos")
+    expect(page.locator("#readerOverlay")).to_be_visible()
+    expect(page.locator("#segPdf")).to_be_visible()
+    expect(page.locator("#segPdf")).to_have_class(re.compile(r"\bactive\b"))
+    expect(page.locator("#segHtml")).to_be_hidden()
+    expect(page.locator("#segPhotos")).to_have_count(0)
+    page.wait_for_function("() => !location.hash.includes('fmt=photos')")
+    assert "fmt=pdf" in page.url, page.url
+    assert page.errors == []
+
+
+def test_story_without_html_or_pdf_shows_placeholder_and_opens_photos_panel(page, base_url, gallery_server):
+    _set_fixture_story(gallery_server, "fx-zoya", html_path="", pdf_path="")
+    open_home(page, base_url)
+    page.locator('.photo-card[data-id="fx-zoya"]').click()
+    expect(page.locator("#readerOverlay")).to_be_visible()
+    expect(page.locator("#readerNoFileView")).to_be_visible()
+    expect(page.locator("#readerNoFileView")).to_contain_text("No story file yet")
+    expect(page.locator("#readerFrame")).to_be_hidden()
+    expect(page.locator("#formatSwitch")).to_be_hidden()
+    expect(page.locator("#photosPanel")).to_be_visible()
+    expect(page.locator("#panelStoryPane")).to_be_visible()
+    expect(page.locator("#panelTabStory")).to_have_text("Story Photos (4)")
+    assert "story=fx-zoya" in page.url and "fmt=" not in page.url, page.url
+    # Closing and re-opening the panel from the placeholder works.
+    page.click("#photosPanelClose")
+    expect(page.locator("#photosPanel")).to_be_hidden()
+    page.click("#readerNoFilePanelBtn")
+    expect(page.locator("#photosPanel")).to_be_visible()
+    assert page.errors == []
+
+
+def test_english_story_paragraphs_justified_and_telugu_left_aligned(page, base_url, gallery_server):
+    import json
+    with open(gallery_server.data_file, encoding="utf-8") as f:
+        stories = json.load(f)["stories"]
+    by_id = {x["id"]: x for x in stories}
+    # Make one fixture story Telugu (lang="te" + .post-content wrapper like real stories).
+    te_path = gallery_server.story_html_path("fx-priya")
+    with open(te_path, encoding="utf-8") as f:
+        te_html = f.read()
+    te_html = te_html.replace('<html lang="en">', '<html lang="te">').replace("<article>", '<article><div class="post"><div class="post-content">').replace("</article>", "</div></div></article>")
+    with open(te_path, "w", encoding="utf-8") as f:
+        f.write(te_html)
+    en_path = gallery_server.story_html_path("fx-zoya")
+    with open(en_path, encoding="utf-8") as f:
+        en_html = f.read()
+    en_html = en_html.replace("<article>", '<article><div class="post"><div class="post-content">').replace("</article>", "</div></div></article>")
+    with open(en_path, "w", encoding="utf-8") as f:
+        f.write(en_html)
+
+    def para_style(sid):
+        page.goto(f"{base_url}/story-html/{sid}")
+        return page.locator(".post-content p").nth(2).evaluate(
+            "el => { const c = getComputedStyle(el); return [c.textAlign, c.hyphens || c.webkitHyphens]; }")
+
+    en = para_style("fx-zoya")
+    assert en[0] == "justify", en
+    assert en[1] == "auto", en
+    te = para_style("fx-priya")
+    assert te[0] in ("left", "start"), te
+
+    # Centered header elements of an English story stay centered.
+    page.goto(f"{base_url}/story-html/fx-zoya")
+    assert page.locator("h1").first.evaluate("el => getComputedStyle(el).textAlign") == "center"
+    assert page.errors == []
+
+
+# Browser Back/Forward on a story page (iframe must not add history entries) -----------
+
+def wait_story_frame_loaded(page, sid=None):
+    frame = page.frame_locator("#readerFrame")
+    expect(frame.locator("p").first).to_be_visible()
+    if sid:
+        page.wait_for_function(
+            "sid => { try { return document.getElementById('readerFrame').contentWindow.location.pathname === '/story-html/' + sid; } catch (e) { return false; } }",
+            arg=sid,
+        )
+    page.wait_for_timeout(300)  # let any iframe history entry settle
+
+
+def assert_back_lands_on_home(page):
+    page.go_back(wait_until="commit")
+    expect(page.locator("#readerOverlay")).to_be_hidden()
+    expect(page.locator(CARDS)).to_have_count(len(ACTIVE_ACTRESSES))
+    expect(page.locator(CARDS).first).to_be_visible()
+    assert "story=" not in page.url, page.url
+
+
+def test_browser_back_after_story_iframe_loaded_returns_to_home(page, base_url):
+    open_home(page, base_url)
+    open_story(page, "fx-kavya")
+    wait_story_frame_loaded(page, "fx-kavya")
+    assert_back_lands_on_home(page)
+    assert page.errors == []
+
+
+def test_browser_back_after_next_story_returns_to_home_in_one_step(page, base_url):
+    open_home(page, base_url)
+    open_story(page, "fx-kavya")
+    wait_story_frame_loaded(page, "fx-kavya")
+    hist_before = page.evaluate("history.length")
+    page.click("#readerNext")
+    page.wait_for_function("() => location.hash.includes('story=') && !location.hash.includes('story=fx-kavya')")
+    current = re.search(r"story=([^&]+)", page.url).group(1)
+    wait_story_frame_loaded(page, current)
+    page.click("#readerNext")
+    page.wait_for_function("prev => location.hash.includes('story=') && !location.hash.includes('story=' + prev)", arg=current)
+    current = re.search(r"story=([^&]+)", page.url).group(1)
+    wait_story_frame_loaded(page, current)
+    assert page.evaluate("history.length") == hist_before, "Next/Prev added browser history entries"
+    assert_back_lands_on_home(page)
+    assert page.errors == []
+
+
+def test_browser_back_after_iframe_reload_from_photo_edit_returns_to_home(page, base_url):
+    open_home(page, base_url)
+    open_story(page, "fx-ananya")
+    wait_story_frame_loaded(page, "fx-ananya")
+    hist_before = page.evaluate("history.length")
+    page.click("#readerRedistributeBtn")
+    expect(page.locator("#toast")).to_contain_text("Redistributed")
+    page.wait_for_function("() => document.getElementById('readerFrame').contentWindow.location.search.includes('t=')")
+    wait_story_frame_loaded(page, "fx-ananya")
+    assert page.evaluate("history.length") == hist_before, "Reloading the story iframe added a history entry"
+    assert_back_lands_on_home(page)
+    assert page.errors == []
+
+
+def test_browser_forward_after_back_reopens_story_with_content(page, base_url):
+    open_home(page, base_url)
+    open_story(page, "fx-kavya")
+    wait_story_frame_loaded(page, "fx-kavya")
+    page.click("#readerNext")
+    page.wait_for_function("() => location.hash.includes('story=') && !location.hash.includes('story=fx-kavya')")
+    current = re.search(r"story=([^&]+)", page.url).group(1)
+    wait_story_frame_loaded(page, current)
+    assert_back_lands_on_home(page)
+
+    page.go_forward(wait_until="commit")
+    expect(page.locator("#readerOverlay")).to_be_visible()
+    page.wait_for_function("sid => location.hash.includes('story=' + sid)", arg=current)
+    wait_story_frame_loaded(page, current)
+    text_len = page.evaluate("() => document.getElementById('readerFrame').contentDocument.body.innerText.trim().length")
+    assert text_len > 100, f"story iframe is blank after Forward (text length {text_len})"
+
+    # Back again still returns to the homepage in a single step.
+    assert_back_lands_on_home(page)
+    assert page.errors == []
+
+
+# Homepage card size pill alignment ---------------------------------------------------
+
+def test_homepage_size_pill_sits_with_right_toolbar_controls(page, base_url):
+    for width in (1440, 1280):
+        page.set_viewport_size({"width": width, "height": 900})
+        open_home(page, base_url)
+        pill = page.locator("#homeCardSizeGroup").bounding_box()
+        left = page.locator(".toolbar-left").bounding_box()
+        search = page.locator(".toolbar-right .search-wrap").bounding_box()
+        gap_to_right = search["x"] - (pill["x"] + pill["width"])
+        gap_to_left = pill["x"] - (left["x"] + left["width"])
+        # The pill sits directly beside the right-hand controls (toolbar gap is 14px),
+        # not floating in the middle between the title and the search box.
+        assert 0 <= gap_to_right <= 20, (width, gap_to_right)
+        # When the toolbar has spare room the pill is pushed away from the title;
+        # at narrower widths the controls fill the row, so only check it hugs the right group.
+        if width >= 1440:
+            assert gap_to_left > gap_to_right, (width, gap_to_left, gap_to_right)
+    assert page.errors == []
+
+
+# Photos Panel: Set as Cover from Story Photos --------------------------------------
+
+def _story_api(page, base_url, sid):
+    res = page.request.get(base_url + "/api/stories")
+    data = res.json()
+    stories = data["stories"] if isinstance(data, dict) else data
+    return next(s for s in stories if s["id"] == sid)
+
+
+def test_set_cover_from_story_photos_panel(page, base_url, gallery_server):
+    sid = "fx-kavya"
+    open_home(page, base_url)
+    open_story(page, sid)
+    open_story_photos_tab(page)
+    cards = page.locator("#panelStoryGrid .story-panel-card")
+    expect(cards).to_have_count(4)
+
+    # Fixture covers live in a separate covers/ file, so make photo #1 the cover first.
+    first_src = cards.nth(0).locator("img").get_attribute("src")
+    cards.nth(0).hover()
+    with page.expect_response(re.compile(rf"/api/stories/{sid}$")):
+        cards.nth(0).locator(".panel-setcover-btn").click()
+    expect(page.locator("#toast")).to_contain_text("Cover photo updated")
+    expect(cards.nth(0).locator(".panel-cover-badge")).to_have_text("★ Cover")
+    expect(page.locator("#panelStoryGrid .panel-cover-badge")).to_have_count(1)
+    expect(cards.nth(0).locator(".panel-setcover-btn")).to_have_count(0)
+    assert _story_api(page, base_url, sid)["cover_url"] == first_src
+
+    # Lightbox opened from Story Photos offers Set as Cover (disabled on the current cover).
+    cards.nth(0).locator("img").click()
+    expect(page.locator("#lightboxOverlay")).to_be_visible()
+    expect(page.locator("#lightboxSetCover")).to_be_visible()
+    expect(page.locator("#lightboxSetCover")).to_be_disabled()
+    page.keyboard.press("Escape")
+    expect(page.locator("#lightboxOverlay")).to_be_hidden()
+
+    # Set photo #3 as the cover from the panel hover button.
+    third_src = cards.nth(2).locator("img").get_attribute("src")
+    cards.nth(2).hover()
+    with page.expect_response(re.compile(rf"/api/stories/{sid}$")) as resp:
+        cards.nth(2).locator(".panel-setcover-btn").click()
+    assert resp.value.request.method == "PUT"
+    expect(page.locator("#toast")).to_contain_text("Cover photo updated")
+    expect(cards.nth(2).locator(".panel-cover-badge")).to_have_text("★ Cover")
+    expect(cards.nth(0).locator(".panel-cover-badge")).to_have_count(0)
+    expect(page.locator("#panelStoryGrid .panel-cover-badge")).to_have_count(1)
+    expect(cards.nth(0).locator(".panel-setcover-btn")).to_have_count(1)
+    story = _story_api(page, base_url, sid)
+    assert story["cover_url"] == third_src, (story["cover_url"], third_src)
+
+    # Lightbox Set as Cover on another story photo works too.
+    cards.nth(1).locator("img").click()
+    expect(page.locator("#lightboxSetCover")).to_be_visible()
+    expect(page.locator("#lightboxSetCover")).to_be_enabled()
+    with page.expect_response(re.compile(rf"/api/stories/{sid}$")):
+        page.locator("#lightboxSetCover").click()
+    expect(page.locator("#lightboxSetCover")).to_be_disabled()
+    page.keyboard.press("Escape")
+    expect(cards.nth(1).locator(".panel-cover-badge")).to_have_count(1)
+    second_src = cards.nth(1).locator("img").get_attribute("src")
+
+    # Back to photo #3 via the panel, then verify homepage card + persistence.
+    cards.nth(2).hover()
+    with page.expect_response(re.compile(rf"/api/stories/{sid}$")):
+        cards.nth(2).locator(".panel-setcover-btn").click()
+    expect(cards.nth(2).locator(".panel-cover-badge")).to_have_count(1)
+    assert second_src != third_src
+
+    page.click("#readerClose")
+    expect(page.locator("#readerOverlay")).to_be_hidden()
+    home_img = page.locator(f'.photo-card[data-id="{sid}"] .photo-media img')
+    expect(home_img).to_have_attribute("src", third_src)
+
+    page.reload()
+    expect(page.locator(CARDS)).to_have_count(len(ACTIVE_ACTRESSES))
+    expect(page.locator(f'.photo-card[data-id="{sid}"] .photo-media img')).to_have_attribute("src", third_src)
+    open_story(page, sid)
+    open_story_photos_tab(page)
+    expect(page.locator("#panelStoryGrid .story-panel-card").nth(2).locator(".panel-cover-badge")).to_have_text("★ Cover")
+    expect(page.locator("#panelStoryGrid .panel-cover-badge")).to_have_count(1)
+    assert page.errors == []
+
+
+def test_set_cover_buttons_fit_at_every_panel_size(page, base_url):
+    open_home(page, base_url)
+    open_story(page, "fx-meera")
+    open_story_photos_tab(page)
+    cards = page.locator("#panelStoryGrid .story-panel-card")
+    expect(cards.first).to_be_visible()
+    for size in ("S", "M", "L", "XL"):
+        page.locator(f'#photosPanelSizeGroup .size-pill-btn:text-is("{size}")').click()
+        page.wait_for_timeout(250)
+        card = cards.nth(0)
+        card.hover()
+        btn = card.locator(".panel-setcover-btn")
+        expect(btn).to_be_visible()
+        cb = card.bounding_box()
+        sb = btn.bounding_box()
+        rb = card.locator(".panel-remove-btn").bounding_box()
+        assert sb["x"] >= cb["x"] - 1, (size, sb, cb)
+        assert sb["x"] + sb["width"] <= rb["x"] + 0.5, (size, sb, rb)
+        assert rb["x"] + rb["width"] <= cb["x"] + cb["width"] + 1, (size, rb, cb)
+        # Full label is visible (not ellipsised).
+        assert btn.evaluate("el => el.scrollWidth <= el.clientWidth + 1"), size
+    assert page.errors == []
+
+
+# Text removal + Undo ----------------------------------------------------------------
+
+SELECT_TEXT_JS = """(phrase) => {
+  const doc = document.getElementById('readerFrame').contentDocument;
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    const i = node.nodeValue.indexOf(phrase);
+    if (i >= 0) {
+      const range = doc.createRange();
+      range.setStart(node, i);
+      range.setEnd(node, i + phrase.length);
+      const sel = doc.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      doc.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+      return true;
+    }
+  }
+  return false;
+}"""
+
+
+def select_story_text_and_remove(page, sid, phrase):
+    assert page.evaluate(SELECT_TEXT_JS, phrase), f"could not select {phrase!r}"
+    bar = page.frame_locator("#readerFrame").locator(".sg-sel-bar")
+    expect(bar).to_be_visible()
+    with page.expect_response(re.compile(rf"/api/stories/{sid}/html-text/remove$")) as resp:
+        bar.click()
+    assert resp.value.json().get("removed") is True
+
+
+def test_remove_selected_text_and_toast_undo_restores(page, base_url, gallery_server):
+    sid = "fx-meera"
+    phrase = "Paragraph 3 of Meera"
+    original = gallery_server.read_story_html(sid)
+    assert phrase in original
+    open_home(page, base_url)
+    open_story(page, sid)
+    wait_story_frame_loaded(page, sid)
+    expect(page.locator("#readerTextUndoBtn")).to_be_hidden()
+    hist_before = page.evaluate("history.length")
+
+    select_story_text_and_remove(page, sid, phrase)
+    frame = page.frame_locator("#readerFrame")
+    expect(frame.locator("body")).not_to_contain_text(phrase)
+    assert phrase not in gallery_server.read_story_html(sid)
+
+    toast = page.locator("#toast")
+    expect(toast).to_be_visible()
+    expect(toast).to_contain_text("Selected text removed from story.")
+    expect(toast.locator(".toast-action-btn")).to_have_text("Undo")
+    expect(page.locator("#readerTextUndoBtn")).to_be_visible()
+
+    with page.expect_response(re.compile(rf"/api/stories/{sid}/html-text/undo$")):
+        toast.locator(".toast-action-btn").click()
+    expect(page.locator("#toast")).to_contain_text("Text restored!")
+    wait_story_frame_loaded(page, sid)
+    expect(page.frame_locator("#readerFrame").locator("body")).to_contain_text(phrase)
+    assert gallery_server.read_story_html(sid) == original
+    expect(page.locator("#readerTextUndoBtn")).to_be_hidden()
+
+    # Restored text is saved to disk, so it survives a reload of the story page.
+    page.reload()
+    expect(page.locator("#readerOverlay")).to_be_visible()
+    wait_story_frame_loaded(page, sid)
+    expect(page.frame_locator("#readerFrame").locator("body")).to_contain_text(phrase)
+
+    # Undo reload must not add iframe history entries (Back still goes home).
+    assert page.evaluate("history.length") == hist_before
+    assert_back_lands_on_home(page)
+    assert page.errors == []
+
+
+def test_remove_text_twice_and_toolbar_undo_text_restores_in_order(page, base_url, gallery_server):
+    sid = "fx-zoya"
+    p2, p5 = "Paragraph 2 of Zoya", "Paragraph 5 of Zoya"
+    original = gallery_server.read_story_html(sid)
+    open_home(page, base_url)
+    open_story(page, sid)
+    wait_story_frame_loaded(page, sid)
+
+    select_story_text_and_remove(page, sid, p2)
+    expect(page.locator("#readerTextUndoBtn")).to_have_text("↩ Undo Text")
+    select_story_text_and_remove(page, sid, p5)
+    expect(page.locator("#readerTextUndoBtn")).to_have_text("↩ Undo Text (2)")
+    html = gallery_server.read_story_html(sid)
+    assert p2 not in html and p5 not in html
+
+    # Toolbar button keeps working after the toast has gone.
+    page.click("#readerTextUndoBtn")
+    expect(page.locator("#toast")).to_contain_text("Text restored!")
+    wait_story_frame_loaded(page, sid)
+    expect(page.frame_locator("#readerFrame").locator("body")).to_contain_text(p5)
+    html = gallery_server.read_story_html(sid)
+    assert p5 in html and p2 not in html
+    expect(page.locator("#readerTextUndoBtn")).to_have_text("↩ Undo Text")
+
+    page.click("#readerTextUndoBtn")
+    wait_story_frame_loaded(page, sid)
+    expect(page.frame_locator("#readerFrame").locator("body")).to_contain_text(p2)
+    assert gallery_server.read_story_html(sid) == original
+    expect(page.locator("#readerTextUndoBtn")).to_be_hidden()
+    assert page.errors == []
+
+
+def test_remove_section_and_undo_restores(page, base_url, gallery_server):
+    sid = "fx-priya"
+    original = gallery_server.read_story_html(sid)
+    open_home(page, base_url)
+    open_story(page, sid)
+    wait_story_frame_loaded(page, sid)
+    frame = page.frame_locator("#readerFrame")
+    article = frame.locator("article").first
+    article.hover()
+    with page.expect_response(re.compile(rf"/api/stories/{sid}/html-blocks/remove$")) as resp:
+        article.locator(".sg-block-del").first.click()
+    assert resp.value.json().get("undo_id")
+    expect(frame.locator("article")).to_have_count(0)
+    expect(page.locator("#toast")).to_contain_text("Section removed from story.")
+    expect(page.locator("#toast .toast-action-btn")).to_have_text("Undo")
+
+    page.locator("#toast .toast-action-btn").click()
+    expect(page.locator("#toast")).to_contain_text("Section restored!")
+    wait_story_frame_loaded(page, sid)
+    expect(page.frame_locator("#readerFrame").locator("article")).to_have_count(1)
+    assert gallery_server.read_story_html(sid) == original
     assert page.errors == []
