@@ -1387,3 +1387,345 @@ body.privacy-locked .card-label {
 .photos-panel[data-photo-size="1"] .panel-setcover-btn { height: 22px; padding: 0 6px; font-size: 10px; }
 .photos-panel[data-photo-size="1"] .panel-cover-badge { top: 5px; left: 5px; font-size: 9.5px; padding: 2px 5px; }
 #lightboxSetCover.is-current-cover { opacity: 0.65; cursor: default; }
+
+
+/* Photos Panel: Find Web tab */
+.photos-panel-tabs .seg-btn { padding: 6px 6px; font-size: 12px; }
+.panel-web-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.panel-web-search-row { display: flex; align-items: center; gap: 8px; }
+.panel-web-input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+.panel-web-input:focus { outline: 2px solid #2563eb; outline-offset: -1px; }
+.panel-web-limit { flex: 0 0 auto; padding: 5px 6px; font-size: 12.5px; border-radius: 8px; }
+.panel-web-fetch-btn { white-space: nowrap; padding: 6px 12px; font-size: 12.5px; }
+.panel-web-fetch-btn:disabled, #panelWebImportBtn:disabled { opacity: 0.55; cursor: default; }
+.panel-web-sources { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.panel-web-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.panel-web-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+.panel-web-badges:empty { display: none; }
+.web-src-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.14);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+}
+.web-src-badge.is-ok { color: #15803d; border-color: rgba(34, 197, 94, 0.45); background: rgba(34, 197, 94, 0.12); }
+.web-src-badge.is-empty { color: #a16207; border-color: rgba(234, 179, 8, 0.45); background: rgba(234, 179, 8, 0.12); }
+.web-src-badge.is-error, .web-src-badge.is-blocked { color: #b91c1c; border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.1); }
+.web-src-badge.is-loading::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 2px solid rgba(37, 99, 235, 0.3);
+  border-top-color: #2563eb;
+  animation: web-spin 0.8s linear infinite;
+}
+@keyframes web-spin { to { transform: rotate(360deg); } }
+.panel-web-select-row { display: flex; align-items: center; gap: 12px; font-size: 12.5px; }
+.panel-web-select-row.hidden { display: none; }
+.link-btn {
+  border: none;
+  background: none;
+  padding: 0;
+  color: #2563eb;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.link-btn:hover { text-decoration: underline; }
+.panel-web-selected-count { margin-left: auto; color: var(--text-secondary); }
+.panel-web-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px;
+}
+.panel-web-loading {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 36px 12px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  text-align: center;
+}
+.panel-web-loading .spinner {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 3px solid rgba(37, 99, 235, 0.2);
+  border-top-color: #2563eb;
+  animation: web-spin 0.8s linear infinite;
+}
+.panel-photo-card.web-panel-card { cursor: pointer; }
+.panel-photo-card.web-panel-card.is-selected { box-shadow: 0 0 0 3px #2563eb; }
+.web-check {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.95);
+  background: rgba(0, 0, 0, 0.35);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+.web-panel-card.is-selected .web-check { background: #2563eb; border-color: #fff; }
+.web-src-tag {
+  position: absolute;
+  left: 7px;
+  bottom: 7px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.6);
+}
+.web-src-tag[data-src="bollywoodhungama"] { background: rgba(190, 24, 93, 0.85); }
+.web-src-tag[data-src="ragalahari"] { background: rgba(126, 34, 206, 0.85); }
+.web-src-tag[data-src="idlebrain"] { background: rgba(3, 105, 161, 0.85); }
+.web-src-tag[data-src="gethucinema"] { background: rgba(180, 83, 9, 0.88); }
+.web-preview-btn {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  font-size: 12px;
+  cursor: zoom-in;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+.panel-photo-card:hover .web-preview-btn, .web-preview-btn:focus-visible { opacity: 1; }
+.photos-panel[data-photo-size="1"] .web-check { width: 18px; height: 18px; font-size: 11px; line-height: 14px; top: 5px; left: 5px; }
+.photos-panel[data-photo-size="1"] .web-src-tag { font-size: 9.5px; padding: 1px 5px; left: 5px; bottom: 5px; }
+.photos-panel[data-photo-size="1"] .web-preview-btn { width: 20px; height: 20px; font-size: 10px; top: 5px; right: 5px; }
+.panel-web-footer { row-gap: 8px; }
+.panel-web-album-label { font-size: 12.5px; color: var(--text-secondary); }
+.panel-web-album { flex: 1 1 120px; }
+#panelWebImportBtn { white-space: nowrap; padding: 6px 12px; font-size: 12.5px; }
+.panel-web-result {
+  flex: 1 0 100%;
+  font-size: 12.5px;
+  color: var(--text);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.panel-web-result.hidden { display: none; }
+.panel-web-result.is-error { color: #b91c1c; }
+.panel-web-result ul { margin: 4px 0 0 16px; padding: 0; flex-basis: 100%; color: var(--text-secondary); }
+
+
+/* --- Homepage sections: Stories | Actresses | Photos --- */
+.section-switch { margin-right: 10px; }
+.section-switch .seg-btn { padding: 5px 14px; cursor: pointer; font-weight: 600; }
+.actress-card .photo-media { aspect-ratio: 3 / 4; }
+/* Actress cards mirror story cards: photo only at rest, hover overlay with details. */
+.actress-card:focus { outline: none; }
+.actress-card:focus-visible .card-hover-layer { opacity: 1; }
+.actress-card:focus-visible .photo-media { box-shadow: 0 0 0 3px var(--accent), var(--shadow-hover); }
+.actress-hover-name {
+  font-size: 13px;
+  font-weight: 650;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+.actress-card .hover-meta-col { min-width: 0; }
+.actress-card .actress-story-count { flex: 0 0 auto; }
+.actress-detail-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; flex-wrap: wrap; }
+.actress-detail-title { font-size: 18px; font-weight: 700; flex: 1; }
+
+.photos-section { display: flex; flex-direction: column; }
+.photos-section-bar { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; flex-wrap: wrap; }
+.photos-section-bar .seg-btn { padding: 5px 14px; cursor: pointer; }
+.photos-section-pane {
+  display: flex; flex-direction: column;
+  border: 1px solid var(--border); border-radius: 14px; overflow: hidden;
+  background: var(--surface, transparent); min-height: 60vh;
+}
+.photos-section-pane.hidden { display: none; }
+.photos-section-pane .panel-web-controls { padding: 12px 14px; }
+.photos-section-pane .panel-web-scroll { flex: 1; overflow: auto; padding: 10px 14px; max-height: none; }
+.photos-section-pane .panel-web-footer { padding: 10px 14px; flex-wrap: wrap; }
+.photos-actress-pick { max-width: 200px; flex: 0 0 auto; }
+.photos-section-pane .panel-web-input { flex: 1 1 180px; }
+.photos-section-pane #panelWebGrid.panel-photo-grid,
+.downloads-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(var(--tile-size), 1fr));
+  gap: 14px;
+}
+.photos-section-pane .web-panel-card { aspect-ratio: 3 / 4; }
+.dl-card {
+  position: relative; border-radius: 10px; overflow: hidden; cursor: pointer;
+  border: 2px solid transparent; background: var(--surface-subtle);
+  display: flex; flex-direction: column;
+}
+.dl-thumb { position: relative; aspect-ratio: 3 / 4; overflow: hidden; }
+.dl-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.dl-card.is-selected { border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37,99,235,.35); }
+.dl-card .web-check {
+  position: absolute; top: 6px; left: 6px; width: 22px; height: 22px; border-radius: 50%;
+  border: 2px solid #fff; background: rgba(0,0,0,.35); color: #fff; font-size: 13px;
+  display: flex; align-items: center; justify-content: center;
+}
+.dl-card.is-selected .web-check { background: #2563eb; }
+.dl-card .web-preview-btn { opacity: 0; }
+.dl-card:hover .web-preview-btn { opacity: 1; }
+.dl-caption { display: flex; justify-content: space-between; gap: 6px; padding: 5px 7px; font-size: 11.5px; color: var(--text-secondary); }
+.dl-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dl-size { flex: 0 0 auto; }
+.downloads-filter-row { flex-wrap: wrap; }
+.downloads-filter-row .mac-select { max-width: 280px; }
+.dl-trash-label { white-space: nowrap; font-size: 12.5px; }
+@media (max-width: 900px) {
+  .section-switch .seg-btn { padding: 5px 9px; }
+}
+
+/* From Downloads: Move to Trash (without importing) */
+.dl-trash-btn { white-space: nowrap; border: 1px solid rgba(255, 59, 48, 0.35); border-radius: 8px; cursor: pointer; }
+.dl-trash-btn:disabled { opacity: 0.45; cursor: default; }
+.dl-trash-btn:disabled:hover { background: rgba(255, 59, 48, 0.12); }
+
+/* From Downloads: inline size pill + full-size preview affordances */
+.dl-size-label { font-size: 12.5px; color: var(--text-secondary); margin-left: 6px; }
+.dl-size-group { flex: 0 0 auto; }
+.dl-card .dl-preview-btn {
+  opacity: 0.85;
+  width: auto;
+  height: auto;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.dl-card:hover .dl-preview-btn, .dl-preview-btn:focus-visible { opacity: 1; }
+.lightbox-caption {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  max-width: 86vw;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+#lightboxDlSelect.is-selected { background: #2563eb; color: #fff; }
+
+/* From Downloads: inline size pill + full-size preview affordances */
+.dl-size-label { font-size: 12.5px; color: var(--text-secondary); margin-left: 6px; }
+.dl-size-group { flex: 0 0 auto; }
+.dl-card .dl-preview-btn {
+  opacity: 0.85;
+  width: auto;
+  height: auto;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.dl-card:hover .dl-preview-btn, .dl-preview-btn:focus-visible { opacity: 1; }
+.lightbox-caption {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  max-width: 86vw;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+#lightboxDlSelect.is-selected { background: #2563eb; color: #fff; }
+
+/* From Downloads: inline size pill + full-size preview affordances */
+.dl-size-label { font-size: 12.5px; color: var(--text-secondary); margin-left: 6px; }
+.dl-size-group { flex: 0 0 auto; }
+.dl-card .dl-preview-btn {
+  opacity: 0.85;
+  width: auto;
+  height: auto;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.dl-card:hover .dl-preview-btn, .dl-preview-btn:focus-visible { opacity: 1; }
+.lightbox-caption {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  max-width: 86vw;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+#lightboxDlSelect.is-selected { background: #2563eb; color: #fff; }

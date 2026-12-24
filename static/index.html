@@ -8,7 +8,7 @@
   <link rel="icon" type="image/png" sizes="64x64" href="/static/favicon-64.png?v=5" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=5" />
   <link rel="manifest" href="/static/manifest.json" />
-  <link rel="stylesheet" href="/static/app.css?v=14" />
+  <link rel="stylesheet" href="/static/app.css?v=19" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -77,6 +77,11 @@
         </div>
 
         <div class="toolbar-center">
+          <div class="segmented section-switch" id="sectionSwitch" role="tablist" aria-label="Homepage section">
+            <button type="button" class="seg-btn active" data-section="stories" id="sectionStoriesBtn" role="tab" aria-selected="true">Stories</button>
+            <button type="button" class="seg-btn" data-section="actresses" id="sectionActressesBtn" role="tab" aria-selected="false">Actresses</button>
+            <button type="button" class="seg-btn" data-section="photos" id="sectionPhotosBtn" role="tab" aria-selected="false">Photos</button>
+          </div>
           <div class="photos-panel-size-group home-size-group" id="homeCardSizeGroup" role="group" aria-label="Card size" title="Card size">
             <button type="button" class="size-pill-btn" data-size="1" aria-pressed="false" title="Small cards">S</button>
             <button type="button" class="size-pill-btn" data-size="2" aria-pressed="false" title="Medium cards">M</button>
@@ -117,6 +122,110 @@
           <button class="primary-btn" id="emptyAddBtn">+ Add Story</button>
         </div>
       </section>
+
+      <!-- Actresses section -->
+      <section class="gallery-wrap section-view hidden" id="actressesWrap">
+        <div class="actress-detail-bar hidden" id="actressDetailBar">
+          <button type="button" class="pill-btn" id="actressBackBtn">← All Actresses</button>
+          <div class="actress-detail-title" id="actressDetailTitle"></div>
+          <button type="button" class="primary-btn" id="actressFindWebBtn">🔎 Find Web Photos</button>
+        </div>
+        <div class="photo-grid" id="actressGrid"></div>
+        <div class="photo-grid hidden" id="actressStoryGrid"></div>
+        <div class="empty-state hidden" id="actressEmpty"><div class="empty-ico">◉</div><h2>No actresses match this view</h2></div>
+      </section>
+
+      <!-- Photos section -->
+      <section class="gallery-wrap section-view photos-section hidden" id="photosWrap">
+        <div class="photos-section-bar">
+          <div class="segmented" id="photosTabs" role="tablist">
+            <button type="button" class="seg-btn active" data-photos-tab="web" id="photosTabWeb" role="tab">Find Web</button>
+            <button type="button" class="seg-btn" data-photos-tab="downloads" id="photosTabDownloads" role="tab">From Downloads</button>
+          </div>
+          <span class="view-sub" id="photosSectionHint">Find photos on the web and import them into an Apple Photos album.</span>
+        </div>
+          <div class="photos-section-pane" id="photosFindWebPane" role="tabpanel">
+            <div class="panel-web-controls">
+              <div class="panel-web-search-row">
+                <select id="photosWebActressPick" class="mac-select photos-actress-pick" title="Pick an actress from your stories" aria-label="Pick an actress">
+                  <option value="">Pick actress…</option>
+                </select>
+                <input type="search" id="panelWebQuery" class="panel-web-input" placeholder="Actress name" aria-label="Search the web for photos of" autocomplete="off" />
+                <select id="panelWebLimit" class="mac-select panel-web-limit" title="How many candidate photos to fetch" aria-label="Number of photos to fetch">
+                  <option value="25">25</option>
+                  <option value="40" selected>40</option>
+                  <option value="60">60</option>
+                </select>
+                <button type="button" class="primary-btn panel-web-fetch-btn" id="panelWebFetchBtn">Fetch from Web</button>
+              </div>
+              <div class="panel-web-sources" id="panelWebSources" role="group" aria-label="Photo sources">
+                <label class="panel-web-source"><input type="checkbox" data-web-source="bollywoodhungama" checked /> Bollywood Hungama</label>
+                <label class="panel-web-source"><input type="checkbox" data-web-source="ragalahari" checked /> Ragalahari</label>
+                <label class="panel-web-source"><input type="checkbox" data-web-source="idlebrain" checked /> Idlebrain</label>
+                <label class="panel-web-source"><input type="checkbox" data-web-source="gethucinema" checked /> Gethu Cinema</label>
+              </div>
+              <div class="panel-web-badges" id="panelWebBadges" aria-live="polite"></div>
+              <div class="panel-web-select-row hidden" id="panelWebSelectRow">
+                <button type="button" class="link-btn" id="panelWebSelectAllBtn">Select All</button>
+                <button type="button" class="link-btn" id="panelWebClearBtn">Clear</button>
+                <span class="panel-web-selected-count" id="panelWebSelectedCount">0 selected</span>
+              </div>
+            </div>
+            <div class="panel-web-scroll" id="panelWebScroll">
+              <div class="ap-status" id="panelWebStatus">Pick an actress or type a name, then click “Fetch from Web”.</div>
+            </div>
+            <div class="photos-panel-footer panel-web-footer">
+              <label class="panel-web-album-label" for="panelWebAlbum">Album</label>
+              <input type="text" id="panelWebAlbum" class="panel-web-input panel-web-album" placeholder="Apple Photos album" autocomplete="off" list="photosAlbumDatalist" />
+              <button type="button" class="primary-btn" id="panelWebImportBtn" disabled>Import Selected to Apple Photos</button>
+              <div class="panel-web-result hidden" id="panelWebResult" aria-live="polite"></div>
+            </div>
+          </div>
+
+
+
+        <div class="photos-section-pane hidden" id="photosDownloadsPane" role="tabpanel">
+          <div class="panel-web-controls downloads-controls">
+            <div class="panel-web-search-row downloads-filter-row">
+              <label class="panel-web-album-label" for="dlFolderSelect">Folder</label>
+              <select id="dlFolderSelect" class="mac-select" title="Folder inside Downloads"><option value="all">All folders</option></select>
+              <label class="panel-web-album-label" for="dlSortSelect">Sort</label>
+              <select id="dlSortSelect" class="mac-select" title="Sort downloads">
+                <option value="newest" selected>Newest</option>
+                <option value="oldest">Oldest</option>
+                <option value="name">Name A–Z</option>
+                <option value="size">Largest</option>
+              </select>
+              <button type="button" class="pill-btn" id="dlRefreshBtn" title="Rescan ~/Downloads">↻ Refresh</button>
+              <span class="view-sub" id="dlCount"></span>
+              <span class="dl-size-label">Size</span>
+              <div class="photos-panel-size-group dl-size-group" id="dlSizeGroup" role="group" aria-label="Thumbnail size" title="Thumbnail size">
+                <button type="button" class="size-pill-btn" data-size="1" aria-pressed="false" title="Small thumbnails">S</button>
+                <button type="button" class="size-pill-btn" data-size="2" aria-pressed="false" title="Medium thumbnails">M</button>
+                <button type="button" class="size-pill-btn active" data-size="3" aria-pressed="true" title="Large thumbnails (default)">L</button>
+                <button type="button" class="size-pill-btn" data-size="4" aria-pressed="false" title="Extra large thumbnails">XL</button>
+              </div>
+            </div>
+            <div class="panel-web-select-row hidden" id="dlSelectRow">
+              <button type="button" class="link-btn" id="dlSelectAllBtn">Select All</button>
+              <button type="button" class="link-btn" id="dlClearBtn">Clear</button>
+              <span class="panel-web-selected-count" id="dlSelectedCount">0 selected</span>
+            </div>
+          </div>
+          <div class="panel-web-scroll downloads-scroll" id="dlScroll">
+            <div class="ap-status">Loading images from Downloads…</div>
+          </div>
+          <div class="photos-panel-footer panel-web-footer downloads-footer">
+            <label class="panel-web-album-label" for="dlAlbum">Album</label>
+            <input type="text" id="dlAlbum" class="panel-web-input panel-web-album" placeholder="Apple Photos album" autocomplete="off" list="photosAlbumDatalist" />
+            <label class="panel-ap-hide dl-trash-label" title="Only moves files that were imported successfully"><input type="checkbox" id="dlMoveToTrash" /> Move to Trash after import</label>
+            <button type="button" class="primary-btn" id="dlImportBtn" disabled>Import Selected to Apple Photos</button>
+            <button type="button" class="danger-btn dl-trash-btn" id="dlTrashBtn" disabled title="Move the selected Downloads photos to Trash without importing them">Move to Trash</button>
+            <div class="panel-web-result hidden" id="dlResult" aria-live="polite"></div>
+          </div>
+        </div>
+        <datalist id="photosAlbumDatalist"></datalist>
+      </section>
     </main>
   </div>
 
@@ -146,7 +255,7 @@
       <div class="reader-bar-right">
           <button class="reader-btn hidden" id="readerTextUndoBtn" title="Restore the last removed text">↩ Undo Text</button>
           <button class="reader-btn" id="readerRedistributeBtn" title="Evenly redistribute all photos across the story">⇄ Redistribute</button>
-          <button class="reader-btn" id="readerPhotosPanelBtn" title="Toggle Photos Panel (Apple Photos &amp; Story Photos)" aria-pressed="false">🖼 Photos Panel</button>
+          <button class="reader-btn" id="readerPhotosPanelBtn" title="Toggle Photos Panel (Story Photos &amp; Apple Photos)" aria-pressed="false">🖼 Photos Panel</button>
         <button class="reader-btn" id="readerFav" title="Favorite">♡</button>
         <button class="reader-btn" id="readerPrev" title="Previous Story (←)">←</button>
         <button class="reader-btn" id="readerNext" title="Next Story (→)">→</button>
@@ -212,11 +321,13 @@
       <div class="lightbox-actions">
         <button class="reader-btn" id="lightboxSetCover">★ Set as Cover</button>
         <button class="reader-btn danger-lite" id="lightboxRemovePhoto">Remove Photo</button>
+        <button type="button" class="reader-btn hidden" id="lightboxDlSelect" aria-pressed="false">☐ Select</button>
         <button class="reader-btn" id="lightboxClose">✕ Close</button>
       </div>
     </div>
     <button class="lightbox-nav prev" id="lightboxPrev">‹</button>
     <img id="lightboxImg" alt="Story photo" />
+    <div class="lightbox-caption hidden" id="lightboxCaption"></div>
     <button class="lightbox-nav next" id="lightboxNext">›</button>
   </div>
 
@@ -390,6 +501,6 @@
   <div class="toast hidden" id="toast"></div>
 
   <input type="file" id="readerAddPhotosInput" accept="image/*" multiple hidden />
-  <script src="/static/app.js?v=18"></script>
+  <script src="/static/app.js?v=24"></script>
 </body>
 </html>
