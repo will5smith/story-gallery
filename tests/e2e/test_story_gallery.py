@@ -2,6 +2,7 @@
 
 Run with:  ./run-e2e-tests.sh
 """
+import os
 import re
 import pytest
 
@@ -278,11 +279,13 @@ def test_reader_format_toggle_has_only_html_and_pdf(page, base_url):
     open_home(page, base_url)
     open_story(page, "fx-kavya")
     labels = page.locator("#formatSwitch .seg-btn").all_text_contents()
-    assert labels == ["PDF", "HTML"], labels
+    assert labels == ["PDF", "HTML", "English", "Telugu"], labels
     expect(page.locator("#segPhotos")).to_have_count(0)
     expect(page.locator("#formatSwitch")).not_to_contain_text("Photos")
-    # Fixture stories are HTML-only, so the unavailable PDF option stays hidden.
-    expect(page.locator("#segHtml")).to_be_visible()
+    # Fixture stories are HTML-only (no PDF, no Tenglish version), so the lone
+    # "HTML" indicator is no longer shown at all.
+    expect(page.locator("#formatSwitch")).to_be_hidden()
+    expect(page.locator("#segHtml")).to_be_hidden()
     expect(page.locator("#segPdf")).to_be_hidden()
     # The Photos Panel toolbar button is still there.
     expect(page.locator("#readerPhotosPanelBtn")).to_be_visible()
@@ -2463,4 +2466,572 @@ def test_actresses_view_shuffle_button_permutes_and_sort_restores(page, base_url
     expect(shuffle).to_be_hidden()
     page.click("#sectionStoriesBtn")
     expect(shuffle).to_be_visible()
+    assert page.errors == []
+
+
+# Story ID reference (reader header, Edit Story modal, search) ---------------------
+
+def _read_clipboard(page):
+    try:
+        page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=page.url.split("#")[0].rstrip("/"))
+    except Exception:
+        pass
+    try:
+        return page.evaluate("navigator.clipboard.readText()")
+    except Exception:
+        return None
+
+
+def test_story_cards_do_not_show_story_id_at_rest_or_on_hover(page, base_url):
+    open_home(page, base_url)
+    # No story ID pills anywhere on the homepage cards.
+    expect(page.locator(".photo-card .story-id-pill")).to_have_count(0)
+    card = page.locator(f"{CARDS}[data-id='fx-ananya']")
+    assert "fx-ananya" not in card.inner_text()
+    card.hover()
+    expect(card.locator(".card-hover-layer")).to_have_css("opacity", "1")
+    assert "fx-ananya" not in card.inner_text()
+    expect(card.locator(".story-id-pill")).to_have_count(0)
+
+    # To Build Later cards stay free of the ID too.
+    page.mouse.move(0, 0)
+    page.locator('.nav-item[data-filter-type="backlog"]').click()
+    backlog = page.locator(f"{CARDS}[data-id='fx-backlog']")
+    expect(backlog).to_be_visible()
+    backlog.hover()
+    assert "fx-backlog" not in backlog.inner_text()
+    expect(page.locator(".photo-card .story-id-pill")).to_have_count(0)
+
+    # Single-actress story grid too.
+    page.locator('.nav-item[data-filter-value="all"]').click()
+    page.locator("#sectionActressesBtn").click()
+    page.locator('#actressGrid .actress-card[data-actress="Kavya"]').click()
+    acard = page.locator("#actressStoryGrid .photo-card[data-id='fx-kavya']")
+    expect(acard).to_be_visible()
+    acard.hover()
+    assert "fx-kavya" not in acard.inner_text()
+    expect(page.locator(".photo-card .story-id-pill")).to_have_count(0)
+    assert page.errors == []
+
+
+def test_reader_header_shows_story_id_and_click_copies(page, base_url):
+    open_home(page, base_url)
+    open_story(page, "fx-kavya")
+    pill = page.locator("#readerStoryId")
+    expect(pill).to_be_visible()
+    expect(pill.locator(".story-id-pill-value")).to_have_text("fx-kavya")
+    expect(pill).to_have_attribute("title", "Click to copy story ID")
+    # Pill sits in the reader header bar.
+    assert pill.evaluate("el => !!el.closest('.reader-bar')")
+
+    pill.click()
+    toast = page.locator("#toast")
+    expect(toast).to_be_visible()
+    expect(toast).to_have_text("Copied ID: fx-kavya")
+    clip = _read_clipboard(page)
+    if clip is not None:
+        assert clip == "fx-kavya", clip
+    # Reader stays open.
+    expect(page.locator("#readerOverlay")).to_be_visible()
+
+    # Moving to the next story updates the displayed ID.
+    page.click("#readerNext")
+    expect(pill.locator(".story-id-pill-value")).not_to_have_text("fx-kavya")
+    new_id = pill.locator(".story-id-pill-value").inner_text().strip()
+    assert new_id.startswith("fx-"), new_id
+    assert page.errors == []
+
+
+def test_reader_story_id_copy_falls_back_without_clipboard_api(page, base_url):
+    page.add_init_script("Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });")
+    open_home(page, base_url)
+    open_story(page, "fx-meera")
+    page.locator("#readerStoryId").click()
+    expect(page.locator("#toast")).to_have_text("Copied ID: fx-meera")
+    expect(page.locator("#readerOverlay")).to_be_visible()
+    assert page.errors == []
+
+
+def test_edit_story_modal_shows_read_only_id_and_add_story_hides_it(page, base_url):
+    open_home(page, base_url)
+    open_story(page, "fx-priya")
+    page.click("#readerEdit")
+    expect(page.locator("#editorOverlay")).to_be_visible()
+    expect(page.locator("#editorHeading")).to_have_text("Edit Story")
+    wrap = page.locator("#editorStoryIdWrap")
+    expect(wrap).to_be_visible()
+    pill = page.locator("#editorStoryId")
+    expect(pill.locator(".story-id-pill-value")).to_have_text("fx-priya")
+    # Read-only: not an editable input.
+    assert pill.evaluate("el => el.tagName") == "BUTTON"
+    expect(page.locator("#editorOverlay input[value='fx-priya']:not([type=hidden])")).to_have_count(0)
+
+    pill.click()
+    expect(page.locator("#toast")).to_have_text("Copied ID: fx-priya")
+    expect(page.locator("#editorOverlay")).to_be_visible()
+    page.click("#editorCancel")
+    expect(page.locator("#editorOverlay")).to_be_hidden()
+
+    # Add Story: no ID yet, so the reference is hidden.
+    page.click("#readerClose")
+    expect(page.locator("#readerOverlay")).to_be_hidden()
+    page.click("#addStoryBtn")
+    expect(page.locator("#editorOverlay")).to_be_visible()
+    expect(page.locator("#editorHeading")).to_have_text("Add Story")
+    expect(wrap).to_be_hidden()
+    page.click("#editorCancel")
+    assert page.errors == []
+
+
+def test_search_by_story_id_filters_to_that_story(page, base_url):
+    open_home(page, base_url)
+    page.fill("#searchInput", "fx-zoya")
+    expect(page.locator(CARDS)).to_have_count(1)
+    assert card_ids(page) == ["fx-zoya"]
+
+    # Case-insensitive, partial, and with a leading "#".
+    page.fill("#searchInput", "FX-MEER")
+    expect(page.locator(CARDS)).to_have_count(1)
+    assert card_ids(page) == ["fx-meera"]
+    page.fill("#searchInput", "#fx-priya")
+    expect(page.locator(CARDS)).to_have_count(1)
+    assert card_ids(page) == ["fx-priya"]
+
+    # Partial prefix shared by all active fixture stories.
+    page.fill("#searchInput", "fx-")
+    expect(page.locator(CARDS)).to_have_count(len(ACTIVE_ACTRESSES))
+    assert "fx-backlog" not in card_ids(page)
+
+    # To Build Later view.
+    page.fill("#searchInput", "")
+    page.locator('.nav-item[data-filter-type="backlog"]').click()
+    page.fill("#searchInput", "fx-backlog")
+    expect(page.locator(CARDS)).to_have_count(1)
+    assert card_ids(page) == ["fx-backlog"]
+    page.fill("#searchInput", "")
+
+    # Single-actress story grid in the Actresses section.
+    page.locator('.nav-item[data-filter-value="all"]').click()
+    page.locator("#sectionActressesBtn").click()
+    page.locator('#actressGrid .actress-card[data-actress="Kavya"]').click()
+    expect(page.locator("#actressStoryGrid .photo-card")).to_have_count(1)
+    page.fill("#searchInput", "fx-kavya")
+    expect(page.locator("#actressStoryGrid .photo-card")).to_have_count(1)
+    page.fill("#searchInput", "fx-zoya")
+    expect(page.locator("#actressStoryGrid .photo-card")).to_have_count(0)
+    assert page.errors == []
+
+
+# English | Telugu toggle for dual-language (Telugu + Tenglish) stories ----------------
+
+_MINI_PDF_HEX = "255044462d312e340a312030206f626a3c3c2f547970652f436174616c6f672f50616765732032203020523e3e656e646f626a0a322030206f626a3c3c2f547970652f50616765732f4b6964735b33203020525d2f436f756e7420315d3e3e656e646f626a0a332030206f626a3c3c2f547970652f506167652f506172656e742032203020522f4d65646961426f785b30203020323030203230305d3e3e656e646f626a0a747261696c65723c3c2f526f6f742031203020523e3e0a2525454f460a"
+
+
+def _make_tenglish_fixture(gallery_server, sid="fx-kavya"):
+    import json
+    import os
+    src = gallery_server.story_html_path(sid)
+    dst = os.path.join(os.path.dirname(src), sid + "_tenglish.html")
+    with open(src, encoding="utf-8") as f:
+        html = f.read()
+    html = html.replace("<body", '<body data-sg-test-variant="tenglish"', 1)
+    with open(dst, "w", encoding="utf-8") as f:
+        f.write(html)
+    with open(src, encoding="utf-8") as f:
+        primary = f.read()
+    if "data-sg-test-variant" not in primary:
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(primary.replace("<body", '<body data-sg-test-variant="telugu"', 1))
+    _set_fixture_story(gallery_server, sid, tenglish_html_path=dst)
+    return dst
+
+
+def _frame_variant(page):
+    frame = page.frame_locator("#readerFrame")
+    expect(frame.locator("body")).to_be_attached()
+    return frame.locator("body").get_attribute("data-sg-test-variant")
+
+
+def test_html_only_story_hides_lone_html_indicator(page, base_url):
+    open_home(page, base_url)
+    open_story(page, "fx-meera")
+    expect(page.locator("#readerFrame")).to_have_attribute("src", re.compile(r"/story-html/fx-meera"))
+    expect(page.locator("#formatSwitch")).to_be_hidden()
+    expect(page.locator("#segEnglish")).to_be_hidden()
+    expect(page.locator("#segTelugu")).to_be_hidden()
+    assert page.errors == []
+
+
+def test_html_plus_pdf_story_keeps_html_pdf_toggle(page, base_url, gallery_server):
+    import os
+    pdf = os.path.join(gallery_server.root, "library", "fx-zoya.pdf")
+    with open(pdf, "wb") as f:
+        f.write(bytes.fromhex(_MINI_PDF_HEX))
+    _set_fixture_story(gallery_server, "fx-zoya", pdf_path=pdf)
+    open_home(page, base_url)
+    open_story(page, "fx-zoya")
+    expect(page.locator("#formatSwitch")).to_be_visible()
+    expect(page.locator("#segHtml")).to_be_visible()
+    expect(page.locator("#segPdf")).to_be_visible()
+    expect(page.locator("#segEnglish")).to_be_hidden()
+    expect(page.locator("#segTelugu")).to_be_hidden()
+    expect(page.locator("#segHtml")).to_have_class(re.compile(r"\bactive\b"))
+    page.click("#segPdf")
+    expect(page.locator("#segPdf")).to_have_class(re.compile(r"\bactive\b"))
+    expect(page.locator("#readerFrame")).not_to_have_attribute("src", re.compile(r"/story-html/"))
+    page.wait_for_function("() => location.hash.includes('fmt=pdf')")
+    page.click("#segHtml")
+    expect(page.locator("#segHtml")).to_have_class(re.compile(r"\bactive\b"))
+    expect(page.locator("#readerFrame")).to_have_attribute("src", re.compile(r"/story-html/fx-zoya"))
+    assert page.errors == []
+
+
+def test_english_telugu_toggle_switches_between_tenglish_and_telugu(page, base_url, gallery_server):
+    _make_tenglish_fixture(gallery_server, "fx-kavya")
+    open_home(page, base_url)
+    open_story(page, "fx-kavya")
+
+    # Toggle replaces the HTML indicator; default is Telugu.
+    expect(page.locator("#formatSwitch")).to_be_visible()
+    visible = page.locator("#formatSwitch .seg-btn:visible").all_text_contents()
+    assert visible == ["English", "Telugu"], visible
+    expect(page.locator("#segHtml")).to_be_hidden()
+    expect(page.locator("#segPdf")).to_be_hidden()
+    expect(page.locator("#segTelugu")).to_have_class(re.compile(r"\bactive\b"))
+    expect(page.locator("#readerFrame")).to_have_attribute("src", re.compile(r"/story-html/fx-kavya(?!\?lang=en)"))
+    assert _frame_variant(page) == "telugu"
+
+    # English -> Tenglish HTML
+    page.click("#segEnglish")
+    expect(page.locator("#segEnglish")).to_have_class(re.compile(r"\bactive\b"))
+    expect(page.locator("#segTelugu")).not_to_have_class(re.compile(r"\bactive\b"))
+    expect(page.locator("#readerFrame")).to_have_attribute("src", re.compile(r"/story-html/fx-kavya\?lang=en"))
+    assert _frame_variant(page) == "tenglish"
+    page.wait_for_function("() => location.hash.includes('lang=en')")
+
+    # Refresh keeps the English choice.
+    page.reload()
+    expect(page.locator("#readerOverlay")).to_be_visible()
+    expect(page.locator("#segEnglish")).to_have_class(re.compile(r"\bactive\b"))
+    expect(page.locator("#readerFrame")).to_have_attribute("src", re.compile(r"/story-html/fx-kavya\?lang=en"))
+    assert _frame_variant(page) == "tenglish"
+
+    # Telugu -> primary HTML again
+    page.click("#segTelugu")
+    expect(page.locator("#segTelugu")).to_have_class(re.compile(r"\bactive\b"))
+    expect(page.locator("#readerFrame")).to_have_attribute("src", re.compile(r"/story-html/fx-kavya(?!\?lang=en)"))
+    assert _frame_variant(page) == "telugu"
+    page.wait_for_function("() => !location.hash.includes('lang=en')")
+
+    # Switching to another story and back does not leak the English state into other stories.
+    page.click("#segEnglish")
+    expect(page.locator("#readerFrame")).to_have_attribute("src", re.compile(r"lang=en"))
+    page.click("#readerNext")
+    expect(page.locator("#readerOverlay")).to_be_visible()
+    expect(page.locator("#segEnglish")).to_be_hidden()
+    assert "lang=en" not in page.url, page.url
+    assert page.errors == []
+
+
+def test_english_variant_serves_tenglish_file_and_edits_target_it(page, base_url, gallery_server):
+    import urllib.request
+    dst = _make_tenglish_fixture(gallery_server, "fx-kavya")
+    primary = gallery_server.story_html_path("fx-kavya")
+    with open(primary, encoding="utf-8") as f:
+        before_primary = f.read()
+    en = urllib.request.urlopen(base_url + "/story-html/fx-kavya?lang=en").read().decode("utf-8")
+    te = urllib.request.urlopen(base_url + "/story-html/fx-kavya").read().decode("utf-8")
+    assert 'data-sg-test-variant="tenglish"' in en
+    assert 'SG_EDIT_QS = "?lang=en"' in en
+    assert 'data-sg-test-variant="telugu"' in te
+    assert 'SG_EDIT_QS = ""' in te
+
+    # A text removal issued from the English view edits only the Tenglish file.
+    with open(dst, encoding="utf-8") as f:
+        tenglish_before = f.read()
+    marker = 'data-sg-test-variant="tenglish"'
+    assert marker in tenglish_before
+    import json
+    req = urllib.request.Request(
+        base_url + "/api/stories/fx-kavya/html-text/remove?lang=en",
+        data=json.dumps({"text": marker}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    res = json.loads(urllib.request.urlopen(req).read().decode())
+    assert res.get("removed") is True, res
+    with open(dst, encoding="utf-8") as f:
+        assert marker not in f.read()
+    with open(primary, encoding="utf-8") as f:
+        assert f.read() == before_primary
+
+    # Undo restores the Tenglish file (snapshot remembers which file was edited).
+    req = urllib.request.Request(
+        base_url + "/api/stories/fx-kavya/html-text/undo",
+        data=json.dumps({"undo_id": res.get("undo_id", "")}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    urllib.request.urlopen(req).read()
+    with open(dst, encoding="utf-8") as f:
+        assert f.read() == tenglish_before
+
+
+# ---------------------------------------------------------------------------
+# Inline Edit mode
+# ---------------------------------------------------------------------------
+def _inline_edit_frame(page):
+    return page.frame_locator("#readerFrame")
+
+
+def _enter_inline_edit(page):
+    expect(page.locator("#readerInlineEditBtn")).to_be_visible()
+    page.click("#readerInlineEditBtn")
+    expect(page.locator("#inlineEditControls")).to_be_visible()
+    expect(page.locator("#readerInlineEditBtn")).to_be_hidden()
+    expect(_inline_edit_frame(page).locator("[data-sg-edit-block][contenteditable='true']").first).to_be_attached()
+
+
+def _edit_paragraph_typo(page, old, new):
+    """Replace a word inside an editable paragraph by selecting it and typing."""
+    ok = page.evaluate(
+        """([oldText]) => {
+          const doc = document.getElementById('readerFrame').contentDocument;
+          const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {
+            const i = node.nodeValue.indexOf(oldText);
+            if (i >= 0) {
+              const range = doc.createRange();
+              range.setStart(node, i);
+              range.setEnd(node, i + oldText.length);
+              const sel = doc.getSelection();
+              sel.removeAllRanges();
+              sel.addRange(range);
+              const host = node.parentElement;
+              host.focus();
+              return true;
+            }
+          }
+          return false;
+        }""",
+        [old],
+    )
+    assert ok, "could not find text to edit"
+    page.keyboard.type(new)
+
+
+def _assert_clean_html_file(text):
+    assert "contenteditable" not in text
+    assert "spellcheck" not in text
+    assert "data-sg-edit" not in text
+    assert "sg-inline-script" not in text
+    assert "sg-inline-style" not in text
+    assert "sg-img-wrap" not in text
+    assert "__sgInlineEdit" not in text
+
+
+def test_inline_edit_save_persists_and_backspace_does_not_remove_text(page, base_url, gallery_server):
+    sid = "fx-meera"
+    original = gallery_server.read_story_html(sid)
+    open_home(page, base_url)
+    open_story(page, sid)
+    wait_story_frame_loaded(page, sid)
+    _enter_inline_edit(page)
+
+    para = _inline_edit_frame(page).locator("p", has_text="Paragraph 3 of Meera").first
+    expect(para).to_have_attribute("contenteditable", "true")
+    expect(para).to_have_attribute("spellcheck", "true")
+    # Figures and images are never editable.
+    assert _inline_edit_frame(page).locator("figure[contenteditable], img[contenteditable], .sg-img-wrap[contenteditable]").count() == 0
+
+    # Select a word and press Backspace: it deletes the selection like a normal editor,
+    # and must NOT trigger the highlight-to-remove-text shortcut.
+    page.evaluate(
+        """() => {
+          const doc = document.getElementById('readerFrame').contentDocument;
+          const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {
+            const i = node.nodeValue.indexOf('Paragraph 3');
+            if (i >= 0) {
+              const range = doc.createRange();
+              range.setStart(node, i);
+              range.setEnd(node, i + 'Paragraph'.length);
+              const sel = doc.getSelection();
+              sel.removeAllRanges();
+              sel.addRange(range);
+              node.parentElement.focus();
+              return;
+            }
+          }
+        }"""
+    )
+    page.keyboard.press("Backspace")
+    page.wait_for_timeout(400)
+    expect(_inline_edit_frame(page).locator(".sg-sel-bar")).to_be_hidden()
+    body = _inline_edit_frame(page).locator("body")
+    expect(body).not_to_contain_text("Paragraph 3 of Meera")
+    expect(body).to_contain_text("3 of Meera")
+    expect(page.locator("#readerOverlay")).to_be_visible()
+    expect(page.locator("#inlineEditControls")).to_be_visible()
+    # Nothing saved yet.
+    assert gallery_server.read_story_html(sid) == original
+
+    page.keyboard.type("Paragraf")
+    expect(body).to_contain_text("Paragraf 3 of Meera")
+    expect(page.locator("#inlineEditStatus")).to_have_text("Unsaved changes")
+
+    with page.expect_response(re.compile(rf"/api/stories/{sid}/inline-edit$")) as resp:
+        page.click("#inlineEditSaveBtn")
+    assert resp.value.json().get("changed") is True
+    expect(page.locator("#inlineEditControls")).to_be_hidden()
+    expect(page.locator("#readerInlineEditBtn")).to_be_visible()
+    wait_story_frame_loaded(page, sid)
+    saved = gallery_server.read_story_html(sid)
+    assert "Paragraf 3 of Meera" in saved
+    assert "Paragraph 3 of Meera" not in saved
+    _assert_clean_html_file(saved)
+    # Only that paragraph changed.
+    assert saved.replace("Paragraf 3 of Meera", "Paragraph 3 of Meera") == original
+
+    page.reload()
+    expect(page.locator("#readerOverlay")).to_be_visible()
+    wait_story_frame_loaded(page, sid)
+    expect(_inline_edit_frame(page).locator("body")).to_contain_text("Paragraf 3 of Meera")
+    expect(_inline_edit_frame(page).locator("[contenteditable]")).to_have_count(0)
+    assert page.errors == []
+
+
+def test_inline_edit_cmd_s_saves_and_undo_restores(page, base_url, gallery_server):
+    sid = "fx-priya"
+    original = gallery_server.read_story_html(sid)
+    open_home(page, base_url)
+    open_story(page, sid)
+    wait_story_frame_loaded(page, sid)
+    _enter_inline_edit(page)
+    _edit_paragraph_typo(page, "Paragraph 4 of Priya", "Paragraph four of Priya")
+    expect(_inline_edit_frame(page).locator("body")).to_contain_text("Paragraph four of Priya")
+
+    with page.expect_response(re.compile(rf"/api/stories/{sid}/inline-edit$")) as resp:
+        page.keyboard.press("Meta+s")
+    assert resp.value.json().get("changed") is True
+    expect(page.locator("#readerInlineEditBtn")).to_be_visible()
+    wait_story_frame_loaded(page, sid)
+    saved = gallery_server.read_story_html(sid)
+    assert "Paragraph four of Priya" in saved
+    _assert_clean_html_file(saved)
+    expect(page.locator("#readerTextUndoBtn")).to_be_visible()
+
+    page.click("#readerTextUndoBtn")
+    expect(page.locator("#toast")).to_contain_text("Edit undone!")
+    wait_story_frame_loaded(page, sid)
+    assert gallery_server.read_story_html(sid) == original
+    expect(_inline_edit_frame(page).locator("body")).to_contain_text("Paragraph 4 of Priya")
+    expect(_inline_edit_frame(page).locator("[contenteditable]")).to_have_count(0)
+    assert page.errors == []
+
+
+def test_inline_edit_cancel_discards_unsaved_changes(page, base_url, gallery_server):
+    sid = "fx-zoya"
+    path = gallery_server.story_html_path(sid)
+    original = gallery_server.read_story_html(sid)
+    mtime = os.path.getmtime(path)
+    open_home(page, base_url)
+    open_story(page, sid)
+    wait_story_frame_loaded(page, sid)
+    _enter_inline_edit(page)
+    _edit_paragraph_typo(page, "Paragraph 2 of Zoya", "Paragraph two of Zoya")
+    expect(_inline_edit_frame(page).locator("body")).to_contain_text("Paragraph two of Zoya")
+    page.click("#inlineEditCancelBtn")
+    expect(page.locator("#inlineEditControls")).to_be_hidden()
+    expect(page.locator("#readerInlineEditBtn")).to_be_visible()
+    wait_story_frame_loaded(page, sid)
+    expect(_inline_edit_frame(page).locator("body")).to_contain_text("Paragraph 2 of Zoya")
+    expect(_inline_edit_frame(page).locator("body")).not_to_contain_text("Paragraph two of Zoya")
+    expect(_inline_edit_frame(page).locator("[contenteditable]")).to_have_count(0)
+    assert gallery_server.read_story_html(sid) == original
+    assert os.path.getmtime(path) == mtime
+    assert page.errors == []
+
+
+def test_inline_edit_english_variant_only_changes_tenglish_file(page, base_url, gallery_server):
+    dst = _make_tenglish_fixture(gallery_server, "fx-kavya")
+    primary = gallery_server.story_html_path("fx-kavya")
+    with open(primary, encoding="utf-8") as f:
+        before_primary = f.read()
+    with open(dst, encoding="utf-8") as f:
+        before_en = f.read()
+    open_home(page, base_url)
+    open_story(page, "fx-kavya")
+    wait_story_frame_loaded(page, "fx-kavya")
+    page.click("#segEnglish")
+    expect(page.locator("#readerFrame")).to_have_attribute("src", re.compile(r"lang=en"))
+    wait_story_frame_loaded(page, "fx-kavya")
+    assert _frame_variant(page) == "tenglish"
+    _enter_inline_edit(page)
+    _edit_paragraph_typo(page, "Paragraph 5 of Kavya", "Paragraph five of Kavya")
+    with page.expect_response(re.compile(r"/api/stories/fx-kavya/inline-edit\?lang=en$")) as resp:
+        page.keyboard.press("Control+s")
+    assert resp.value.json().get("changed") is True
+    wait_story_frame_loaded(page, "fx-kavya")
+    with open(dst, encoding="utf-8") as f:
+        after_en = f.read()
+    with open(primary, encoding="utf-8") as f:
+        assert f.read() == before_primary
+    assert "Paragraph five of Kavya" in after_en
+    assert after_en != before_en
+    _assert_clean_html_file(after_en)
+    # Still on the English variant after saving.
+    assert _frame_variant(page) == "tenglish"
+
+    # Switching language while editing exits edit mode without saving to the other file.
+    _enter_inline_edit(page)
+    _edit_paragraph_typo(page, "Paragraph 6 of Kavya", "Paragraph six of Kavya")
+    page.on("dialog", lambda d: d.accept())
+    page.click("#segTelugu")
+    expect(page.locator("#readerInlineEditBtn")).to_be_visible()
+    expect(page.locator("#inlineEditControls")).to_be_hidden()
+    wait_story_frame_loaded(page, "fx-kavya")
+    assert _frame_variant(page) == "telugu"
+    expect(_inline_edit_frame(page).locator("[contenteditable]")).to_have_count(0)
+    with open(primary, encoding="utf-8") as f:
+        assert f.read() == before_primary
+    with open(dst, encoding="utf-8") as f:
+        assert f.read() == after_en
+    assert page.errors == []
+
+
+def test_inline_edit_exit_restores_reading_mode_and_hidden_on_pdf(page, base_url, gallery_server):
+    sid = "fx-ananya"
+    open_home(page, base_url)
+    open_story(page, sid)
+    wait_story_frame_loaded(page, sid)
+    _enter_inline_edit(page)
+    page.click("#inlineEditSaveBtn")  # no changes: just leaves edit mode
+    expect(page.locator("#readerInlineEditBtn")).to_be_visible()
+    wait_story_frame_loaded(page, sid)
+    frame = _inline_edit_frame(page)
+    expect(frame.locator("[contenteditable]")).to_have_count(0)
+    expect(frame.locator("[data-sg-edit-block]")).to_have_count(0)
+
+    # Normal reading mode: highlight + Backspace still removes text.
+    phrase = "Paragraph 3 of Ananya"
+    select_story_text(page, phrase)
+    focus_inside_reader(page)
+    with page.expect_response(re.compile(rf"/api/stories/{sid}/html-text/remove$")):
+        page.keyboard.press("Backspace")
+    expect(frame.locator("body")).not_to_contain_text(phrase)
+
+    # PDF view hides the Edit button.
+    pdf = os.path.join(gallery_server.root, "library", "fx-zoya.pdf")
+    with open(pdf, "wb") as f:
+        f.write(bytes.fromhex(_MINI_PDF_HEX))
+    _set_fixture_story(gallery_server, "fx-zoya", html_path="", pdf_path=pdf)
+    page.click("#readerClose")
+    page.reload()
+    open_story_pdf = page.locator('.photo-card[data-id="fx-zoya"]')
+    open_story_pdf.click()
+    expect(page.locator("#readerOverlay")).to_be_visible()
+    expect(page.locator("#readerInlineEditBtn")).to_be_hidden()
     assert page.errors == []

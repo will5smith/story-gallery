@@ -6,6 +6,7 @@
   let randomOrderMap = new Map();
   let activeReaderId = null;
   let activeFormat = "pdf";
+  let activeLang = "te"; // "te" = primary html_path, "en" = tenglish_html_path (English | Telugu toggle)
   let editorGallery = []; // [{path, url}]
   let lightboxItems = [];
   let lightboxIndex = 0;
@@ -26,7 +27,7 @@
     const last = stack[stack.length - 1];
     btn.title = last && last.kind === "section"
       ? "Restore the last removed section"
-      : "Restore the last removed text";
+      : (last && last.kind === "inline-edit" ? "Undo the last saved inline edit" : "Restore the last removed text");
   }
 
   async function undoLastTextRemoval(storyId) {
@@ -44,14 +45,249 @@
       if (res && res.story) {
         updateLocalStory(res.story);
         if (activeReaderId === sid && activeFormat === "html" && res.story.html_url) {
-          setReaderFrameUrl(res.story.html_url + "?t=" + Date.now());
+          setReaderFrameUrl(cacheBust(readerHtmlUrl(res.story)));
         }
-        showToast(entry.kind === "section" ? "Section restored!" : "Text restored!");
+        showToast(entry.kind === "section" ? "Section restored!" : (entry.kind === "inline-edit" ? "Edit undone!" : "Text restored!"));
       }
     } catch (err) {
       showToast("Could not undo — that removal can no longer be restored.");
     }
     refreshTextUndoButton();
+  }
+
+
+
+  // ---------------------------------------------------------------------------
+  // Inline Edit mode: fix typos, grammar and sentence structure in the reader.
+  // ---------------------------------------------------------------------------
+  let inlineEditOn = false;
+  let inlineEditDirty = false;
+  let inlineEditSaving = false;
+  let inlineEditTarget = null; // { storyId, lang } captured when Edit mode starts
+
+  function inlineEditApi() {
+    try {
+      const frame = $("readerFrame");
+      const win = frame && frame.contentWindow;
+      return win && win.__sgInlineEdit ? win.__sgInlineEdit : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function setInlineEditStatus(text, kind) {
+    const el = $("inlineEditStatus");
+    if (!el) return;
+    el.textContent = text || "";
+    el.classList.toggle("is-dirty", kind === "dirty");
+    el.classList.toggle("is-saved", kind === "saved");
+  }
+
+  function refreshInlineEditControls() {
+    const btn = $("readerInlineEditBtn");
+    const controls = $("inlineEditControls");
+    const htmlView = !!activeReaderId && activeFormat === "html" && !$("readerOverlay").classList.contains("hidden");
+    if (btn) {
+      btn.classList.toggle("hidden", !htmlView || inlineEditOn);
+      btn.classList.toggle("is-active", inlineEditOn);
+      btn.setAttribute("aria-pressed", inlineEditOn ? "true" : "false");
+    }
+    if (controls) controls.classList.toggle("hidden", !(htmlView && inlineEditOn));
+  }
+
+  function enableInlineEditInFrame() {
+    const api = inlineEditApi();
+    if (!api) return false;
+    api.enable();
+    return true;
+  }
+
+  function enterInlineEdit() {
+    if (inlineEditOn || !activeReaderId || activeFormat !== "html") return;
+    if (!enableInlineEditInFrame()) {
+      showToast("The story is still loading — try Edit again in a moment.");
+      return;
+    }
+    inlineEditOn = true;
+    inlineEditDirty = false;
+    inlineEditTarget = { storyId: activeReaderId, lang: activeLang };
+    setInlineEditStatus("Editing — click any text to fix it", "");
+    refreshInlineEditControls();
+  }
+
+  function exitInlineEditState() {
+    inlineEditOn = false;
+    inlineEditDirty = false;
+    inlineEditTarget = null;
+    refreshInlineEditControls();
+  }
+
+  // Returns true if it is OK to leave the current view. Discards unsaved edits
+  // only after confirmation (or silently when confirmLeave is false).
+  function guardInlineEditLeave(confirmLeave = true) {
+    if (!inlineEditOn) return true;
+    if (inlineEditDirty && confirmLeave && !window.confirm("You have unsaved story edits. Discard them?")) return false;
+    const api = inlineEditApi();
+    if (api) { try { api.disable(); } catch (_) {} }
+    exitInlineEditState();
+    return true;
+  }
+
+  function cancelInlineEdit() {
+    if (!inlineEditOn) return;
+    const wasDirty = inlineEditDirty;
+    const s = stories.find((x) => x.id === activeReaderId);
+    exitInlineEditState();
+    if (s && activeFormat === "html") setReaderFrameUrl(cacheBust(readerHtmlUrl(s)));
+    showToast(wasDirty ? "Edits discarded." : "Edit mode closed.");
+  }
+
+  async function saveInlineEdit() {
+    if (!inlineEditOn || inlineEditSaving) return;
+    const api = inlineEditApi();
+    const target = inlineEditTarget;
+    if (!api || !target) return;
+    // Never save into a different story or language than the one Edit mode started on.
+    if (target.storyId !== activeReaderId || target.lang !== activeLang || activeFormat !== "html") {
+      guardInlineEditLeave(false);
+      return;
+    }
+    const payload = api.collect();
+    if (!payload.dirty) {
+      exitInlineEditState();
+      const s = stories.find((x) => x.id === activeReaderId);
+      if (s) setReaderFrameUrl(cacheBust(readerHtmlUrl(s)));
+      showToast("No changes to save.");
+      return;
+    }
+    inlineEditSaving = true;
+    setInlineEditStatus("Saving…", "");
+    try {
+      const qs = target.lang === "en" ? "?lang=en" : "";
+      const res = await api_fetch_inline(target.storyId, qs, payload);
+      if (res && res.story) updateLocalStory(res.story);
+      if (res && res.undo_id) {
+        const stack = (removedTextUndoByStory[target.storyId] = removedTextUndoByStory[target.storyId] || []);
+        stack.push({ undo_id: res.undo_id, kind: "inline-edit" });
+      }
+      exitInlineEditState();
+      const s = stories.find((x) => x.id === activeReaderId);
+      if (s && activeFormat === "html") setReaderFrameUrl(cacheBust(readerHtmlUrl(s)));
+      refreshTextUndoButton();
+      if (res && res.changed) {
+        showToast("Edits saved.", res.undo_id ? { label: "Undo", onClick: () => undoLastTextRemoval(target.storyId) } : undefined);
+      } else {
+        showToast("No changes to save.");
+      }
+    } catch (err) {
+      setInlineEditStatus("Could not save — " + (err && err.message ? err.message : "error"), "dirty");
+      showToast("Could not save edits: " + (err && err.message ? err.message : "error"));
+    } finally {
+      inlineEditSaving = false;
+    }
+  }
+
+  async function api_fetch_inline(storyId, qs, payload) {
+    return api("/api/stories/" + encodeURIComponent(storyId) + "/inline-edit" + qs, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ original_count: payload.original_count, blocks: payload.blocks }),
+    });
+  }
+
+  if ($("readerInlineEditBtn")) $("readerInlineEditBtn").addEventListener("click", enterInlineEdit);
+  if ($("inlineEditSaveBtn")) $("inlineEditSaveBtn").addEventListener("click", saveInlineEdit);
+  if ($("inlineEditCancelBtn")) $("inlineEditCancelBtn").addEventListener("click", cancelInlineEdit);
+
+  window.addEventListener("message", (e) => {
+    if (!e.data || !inlineEditOn) return;
+    const frame = $("readerFrame");
+    if (!frame || e.source !== frame.contentWindow) return;
+    if (e.data.type === "sg-edit-dirty") {
+      inlineEditDirty = !!e.data.dirty;
+      setInlineEditStatus(inlineEditDirty ? "Unsaved changes" : "Editing — click any text to fix it", inlineEditDirty ? "dirty" : "");
+    } else if (e.data.type === "sg-edit-save") {
+      saveInlineEdit();
+    } else if (e.data.type === "sg-edit-cancel") {
+      cancelInlineEdit();
+    }
+  });
+
+  window.addEventListener("beforeunload", (e) => {
+    if (inlineEditOn && inlineEditDirty) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+
+  // Cmd/Ctrl+S while editing saves, even when focus is in the toolbar.
+  window.addEventListener("keydown", (e) => {
+    if (!inlineEditOn) return;
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === "s" || e.key === "S")) {
+      e.preventDefault();
+      saveInlineEdit();
+    }
+  }, true);
+
+  // Story ID reference: copy-to-clipboard pills (reader header + Edit Story modal).
+  function legacyCopyText(text) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-1000px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+    ta.remove();
+    return ok;
+  }
+
+  async function copyStoryId(id) {
+    if (!id) return;
+    let ok = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(id);
+        ok = true;
+      }
+    } catch (_) { ok = false; }
+    if (!ok) ok = legacyCopyText(id);
+    showToast(ok ? "Copied ID: " + id : "Could not copy ID: " + id);
+  }
+
+  function setStoryIdPill(btn, id) {
+    if (!btn) return;
+    btn.dataset.storyId = id || "";
+    btn.textContent = "";
+    if (!id) return;
+    const label = document.createElement("span");
+    label.className = "story-id-pill-label";
+    label.textContent = "ID";
+    const value = document.createElement("span");
+    value.className = "story-id-pill-value";
+    value.textContent = id;
+    const icon = document.createElement("span");
+    icon.className = "story-id-pill-copy";
+    icon.setAttribute("aria-hidden", "true");
+    icon.textContent = "\u29C9";
+    btn.append(label, value, icon);
+  }
+
+  document.addEventListener("click", (e) => {
+    const pill = e.target.closest(".story-id-pill");
+    if (!pill) return;
+    e.preventDefault();
+    e.stopPropagation();
+    copyStoryId(pill.dataset.storyId || "");
+  });
+
+  // Story search also matches the story id (full or partial, case-insensitive; a leading "#" is ignored).
+  function storyIdMatchesSearch(s) {
+    const q = searchQuery.replace(/^#+/, "");
+    return !!q && String(s.id || "").toLowerCase().includes(q);
   }
 
   function showToast(msg, action) {
@@ -257,13 +493,13 @@
       btn.disabled = true;
       btn.textContent = "Redistributing…";
       try {
-        const res = await api(`/api/stories/${s.id}/html-images/redistribute`, { method: "POST" });
+        const res = await api(`/api/stories/${s.id}/html-images/redistribute` + editLangQuery(), { method: "POST" });
         if (res && res.story) {
           const stack = (removedPhotoUndoByStory[s.id] = removedPhotoUndoByStory[s.id] || []);
           stack.push({ undo_id: res.undo_id || "", path: "" });
           updateLocalStory(res.story);
           if (activeFormat === "html" && res.story.html_url) {
-            setReaderFrameUrl(res.story.html_url + "?t=" + Date.now());
+            setReaderFrameUrl(cacheBust(readerHtmlUrl(res.story)));
           }
           showToast(`Redistributed ${res.count || 0} photos evenly across the story.`, {
             label: "Undo",
@@ -321,12 +557,13 @@
     const params = new URLSearchParams(raw);
     const id = params.get("story");
     if (!id) return null;
-    return { id, fmt: params.get("fmt") || "" };
+    return { id, fmt: params.get("fmt") || "", lang: params.get("lang") || "" };
   }
 
   function storyHash(id, fmt) {
     let h = "#story=" + encodeURIComponent(id);
     if (fmt) h += "&fmt=" + encodeURIComponent(fmt);
+    if (id && id === activeReaderId && activeLang === "en") h += "&lang=en";
     return h;
   }
 
@@ -351,11 +588,47 @@
     return s.has_html ? "html" : (s.has_pdf ? "pdf" : "none");
   }
 
+  // Dual-language stories: primary html_path (Telugu) plus tenglish_html_path (Tenglish/English).
+  function hasTenglish(s) {
+    return !!(s && s.has_html && s.has_tenglish && s.tenglish_html_url);
+  }
+
+  function readerHtmlUrl(s) {
+    if (activeLang === "en" && hasTenglish(s)) return s.tenglish_html_url;
+    return (s && s.html_url) || "";
+  }
+
+  function cacheBust(url) {
+    if (!url) return "about:blank";
+    return url + (url.includes("?") ? "&" : "?") + "t=" + Date.now();
+  }
+
+  function editLangQuery() {
+    return activeLang === "en" ? "?lang=en" : "";
+  }
+
+  function rememberedLang(id) {
+    try { return sessionStorage.getItem("sg-lang-" + id) || ""; } catch (_) { return ""; }
+  }
+
+  function rememberLang(id, lang) {
+    try { sessionStorage.setItem("sg-lang-" + id, lang); } catch (_) {}
+  }
+
+  function pickLang(s, wanted) {
+    if (!hasTenglish(s)) return "te";
+    if (wanted === "en" || wanted === "te") return wanted;
+    const saved = rememberedLang(s.id);
+    return saved === "en" ? "en" : "te";
+  }
+
   function urlFormat(fmt) {
     return fmt === "html" || fmt === "pdf" ? fmt : "";
   }
 
   async function syncReaderFromUrl() {
+    // Browser Back/Forward: discard unsaved inline edits cleanly (no prompt, so history stays consistent).
+    if (inlineEditOn) guardInlineEditLeave(false);
     const target = readStoryFromUrl();
     if (!target) {
       if (activeReaderId) closeReader({ fromHistory: true });
@@ -369,6 +642,13 @@
       return;
     }
     if (activeReaderId === s.id) {
+      const wantLang = hasTenglish(s) && target.lang === "en" ? "en" : (hasTenglish(s) && target.lang === "te" ? "te" : activeLang);
+      if (wantLang !== activeLang) {
+        activeLang = wantLang;
+        rememberLang(s.id, activeLang);
+        syncReaderChrome(s);
+        loadReaderView(s);
+      }
       if (target.fmt && target.fmt !== activeFormat && formatAllowed(s, target.fmt)) {
         activeFormat = target.fmt;
         syncReaderChrome(s);
@@ -380,7 +660,7 @@
       }
       return;
     }
-    await openReader(s.id, { fromHistory: true, format: target.fmt });
+    await openReader(s.id, { fromHistory: true, format: target.fmt, lang: target.lang });
   }
 
   window.addEventListener("popstate", () => { syncReaderFromUrl(); });
@@ -464,7 +744,7 @@
 
       if (searchQuery) {
         const hay = `${s.title} ${s.actress} ${s.album} ${(s.tags || []).join(" ")} ${s.notes}`.toLowerCase();
-        if (!hay.includes(searchQuery)) return false;
+        if (!hay.includes(searchQuery) && !storyIdMatchesSearch(s)) return false;
       }
       return true;
     });
@@ -627,10 +907,18 @@
   async function openReader(id, opts = {}) {
     const s = stories.find((x) => x.id === id);
     if (!s) return;
+    if (!guardInlineEditLeave(!opts.fromHistory)) return;
     const wasOpen = !!activeReaderId && !$("readerOverlay").classList.contains("hidden");
     activeReaderId = id;
     activeFormat = defaultFormat(s);
     if (opts.format && formatAllowed(s, opts.format)) activeFormat = opts.format;
+    if (opts.fromHistory) {
+      // Restored from the URL/history: the hash decides (no lang=en means Telugu).
+      activeLang = pickLang(s, opts.lang === "en" ? "en" : "te");
+    } else {
+      // Fresh open from the library: honour the last choice made in this session.
+      activeLang = pickLang(s, opts.lang || "");
+    }
     // Opening from the homepage adds a history entry (so Back closes the reader);
     // switching stories inside the reader or restoring from the URL replaces it.
     if (opts.fromHistory || wasOpen) writeStoryUrl(id, urlFormat(activeFormat), "replace");
@@ -654,18 +942,29 @@
   function syncReaderChrome(s) {
     $("readerTitle").textContent = s.title;
     $("readerSub").textContent = [s.actress, s.album].filter(Boolean).join(" · ");
+    const rid = $("readerStoryId");
+    setStoryIdPill(rid, s.id);
+    rid.classList.toggle("hidden", !s.id);
     $("readerStatus").value = s.status || "unread";
     $("readerFav").textContent = s.favorite ? "♥" : "♡";
     $("readerFav").classList.toggle("is-fav", !!s.favorite);
 
-    $("segPdf").classList.toggle("hidden", !s.has_pdf);
-    $("segHtml").classList.toggle("hidden", !s.has_html);
-    // Nothing to switch between when the story has no HTML/PDF file.
-    $("formatSwitch").classList.toggle("hidden", !s.has_pdf && !s.has_html);
+    const dual = hasTenglish(s);
+    if (!dual) activeLang = "te";
+    $("segEnglish").classList.toggle("hidden", !dual);
+    $("segTelugu").classList.toggle("hidden", !dual);
+    // Dual-language stories get the English | Telugu toggle instead of HTML | PDF.
+    $("segPdf").classList.toggle("hidden", dual || !s.has_pdf);
+    // A lone "HTML" button is not useful: only show HTML when there is a PDF to switch to.
+    $("segHtml").classList.toggle("hidden", dual || !s.has_html || !s.has_pdf);
+    // Show the switch for dual-language stories, HTML+PDF stories, or PDF-only stories.
+    $("formatSwitch").classList.toggle("hidden", !(dual || s.has_pdf));
 
     $("formatSwitch").querySelectorAll(".seg-btn").forEach((b) => {
-      b.classList.toggle("active", b.dataset.fmt === activeFormat);
+      if (b.dataset.lang) b.classList.toggle("active", dual && b.dataset.lang === activeLang);
+      else b.classList.toggle("active", !dual && b.dataset.fmt === activeFormat);
     });
+    refreshInlineEditControls();
   }
 
   async function removePhotoFromActiveStory(photoPath) {
@@ -673,7 +972,7 @@
     if (!s) return;
     let res;
     if (s.has_html) {
-      res = await api(`/api/stories/${s.id}/html-images/remove`, {
+      res = await api(`/api/stories/${s.id}/html-images/remove` + editLangQuery(), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ path: photoPath }),
@@ -700,7 +999,7 @@
     updateLocalStory(res.story);
     if (activeFormat === "none") loadReaderView(res.story);
     else if (activeFormat === "html" && res.story.html_url) {
-      setReaderFrameUrl(res.story.html_url + "?t=" + Date.now());
+      setReaderFrameUrl(cacheBust(readerHtmlUrl(res.story)));
     }
     showToast(res.removed_from_html ? "Photo removed from story & gallery." : "Photo removed from gallery.", {
       label: "Undo",
@@ -718,7 +1017,7 @@
     if (!s) return;
     let res;
     if (s.has_html) {
-      res = await api(`/api/stories/${sid}/html-images/undo`, {
+      res = await api(`/api/stories/${sid}/html-images/undo` + editLangQuery(), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ undo_id: entry.undo_id, path: entry.path }),
@@ -744,7 +1043,7 @@
       }
       if (activeFormat === "none") loadReaderView(res.story);
       else if (activeFormat === "html" && res.story.html_url) {
-        setReaderFrameUrl(res.story.html_url + "?t=" + Date.now());
+        setReaderFrameUrl(cacheBust(readerHtmlUrl(res.story)));
       }
       showToast("Photo restored!");
     }
@@ -755,7 +1054,7 @@
     if (!s || !newPaths.length) return;
     let res;
     if (s.has_html) {
-      res = await api(`/api/stories/${s.id}/html-images/add`, {
+      res = await api(`/api/stories/${s.id}/html-images/add` + editLangQuery(), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ paths: newPaths }),
@@ -773,7 +1072,7 @@
     updateLocalStory(res.story);
     if (activeFormat === "none") loadReaderView(res.story);
     else if (activeFormat === "html" && res.story.html_url) {
-      setReaderFrameUrl(res.story.html_url + "?t=" + Date.now());
+      setReaderFrameUrl(cacheBust(readerHtmlUrl(res.story)));
     }
     const n = newPaths.length;
     showToast(res.added_to_html ? `Added ${n} ${n === 1 ? "photo" : "photos"} to story & gallery!` : `Added ${n} ${n === 1 ? "photo" : "photos"}!`);
@@ -1293,8 +1592,9 @@
     noFile.classList.add("hidden");
     noFile.innerHTML = "";
     $("readerFrame").classList.remove("hidden");
-    const url = activeFormat === "pdf" ? s.pdf_url : s.html_url;
+    const url = activeFormat === "pdf" ? s.pdf_url : readerHtmlUrl(s);
     setReaderFrameUrl(url || "about:blank");
+    refreshInlineEditControls();
   }
 
   $("readerAddPhotosInput").addEventListener("change", async (e) => {
@@ -1418,6 +1718,7 @@
   });
 
   function closeReader(opts = {}) {
+    if (!guardInlineEditLeave(!opts.fromHistory)) return;
     activeReaderId = null;
     refreshTextUndoButton();
     if (!opts.fromHistory && readStoryFromUrl()) writeStoryUrl(null, null, "replace");
@@ -1445,7 +1746,21 @@
     if (!btn) return;
     const s = stories.find((x) => x.id === activeReaderId);
     if (!s) return;
+    if (btn.dataset.lang) {
+      if (!hasTenglish(s)) return;
+      const lang = btn.dataset.lang === "en" ? "en" : "te";
+      if (lang === activeLang && activeFormat === "html") return;
+      if (!guardInlineEditLeave(true)) return;
+      activeLang = lang;
+      activeFormat = "html";
+      rememberLang(s.id, activeLang);
+      if (readStoryFromUrl()) writeStoryUrl(s.id, urlFormat(activeFormat), "replace");
+      syncReaderChrome(s);
+      loadReaderView(s);
+      return;
+    }
     if (!formatAllowed(s, btn.dataset.fmt)) return;
+    if (btn.dataset.fmt !== activeFormat && !guardInlineEditLeave(true)) return;
     activeFormat = btn.dataset.fmt;
     if (readStoryFromUrl()) writeStoryUrl(s.id, urlFormat(activeFormat), "replace");
     syncReaderChrome(s);
@@ -1471,14 +1786,16 @@
   $("readerNewTab").addEventListener("click", () => {
     const s = stories.find((x) => x.id === activeReaderId);
     if (!s) return;
-    const url = activeFormat === "html" ? s.html_url : s.pdf_url;
+    const url = activeFormat === "html" ? readerHtmlUrl(s) : s.pdf_url;
     if (url) window.open(url, "_blank");
   });
 
   $("readerReveal").addEventListener("click", async () => {
     const s = stories.find((x) => x.id === activeReaderId);
     if (!s) return;
-    const path = activeFormat === "html" ? s.html_path : s.pdf_path;
+    const path = activeFormat === "html"
+      ? (activeLang === "en" && s.tenglish_html_path ? s.tenglish_html_path : s.html_path)
+      : s.pdf_path;
     if (path) {
       await api("/api/reveal", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) });
     }
@@ -1506,6 +1823,7 @@
     if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && !e.repeat &&
         (e.key === "Backspace" || e.key === "Delete") &&
         !(e.target && e.target.isContentEditable) &&
+        !inlineEditOn &&
         activeReaderId && activeFormat === "html" &&
         !$("readerOverlay").classList.contains("hidden") &&
         $("lightboxOverlay").classList.contains("hidden") &&
@@ -1544,6 +1862,13 @@
         return;
       }
     }
+    if (activeReaderId && inlineEditOn && e.key === "Escape") {
+      cancelInlineEdit();
+      return;
+    }
+    if (activeReaderId && inlineEditOn && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      return;
+    }
     if (activeReaderId) {
       if (e.key === "Escape") closeReader();
       if (e.key === "ArrowLeft") stepReader(-1);
@@ -1555,6 +1880,8 @@
   function openEditor(story = null) {
     $("formError").classList.add("hidden");
     $("editId").value = story ? story.id : "";
+    setStoryIdPill($("editorStoryId"), story ? story.id : "");
+    $("editorStoryIdWrap").classList.toggle("hidden", !(story && story.id));
     $("editorHeading").textContent = story ? "Edit Story" : "Add Story";
     $("titleInput").value = story ? story.title : "";
     $("actressInput").value = story ? story.actress || "" : "";
@@ -2258,7 +2585,7 @@
       const key = actressDetail.toLowerCase();
       let list = activeLibraryStories().filter((s) => actressGroupName(s).toLowerCase() === key);
       if (searchQuery) {
-        list = list.filter((s) => (s.title + " " + s.actress + " " + (s.tags || []).join(" ")).toLowerCase().includes(searchQuery));
+        list = list.filter((s) => (s.title + " " + s.actress + " " + (s.tags || []).join(" ")).toLowerCase().includes(searchQuery) || storyIdMatchesSearch(s));
       }
       list.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
       bar.classList.remove("hidden");
