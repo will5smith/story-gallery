@@ -54,6 +54,10 @@ def scan_library():
             existing_paths.add(os.path.abspath(s["pdf_path"]))
         if s.get("html_path"):
             existing_paths.add(os.path.abspath(s["html_path"]))
+        # Alternate-language HTML (e.g. the Tenglish version behind the English | Telugu
+        # toggle) belongs to an existing story and must not be imported as a new one.
+        if s.get("tenglish_html_path"):
+            existing_paths.add(os.path.abspath(os.path.expanduser(s["tenglish_html_path"])))
 
     added = []
     now = int(time.time())

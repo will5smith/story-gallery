@@ -152,6 +152,9 @@ def serialize_story(s):
     out["html_url"] = f"/story-html/{urllib.parse.quote(s['id'])}" if (hp and os.path.isfile(hp)) else ""
     out["has_pdf"] = bool(out["pdf_url"])
     out["has_html"] = bool(out["html_url"])
+    tp = tenglish_html_file(s)
+    out["tenglish_html_url"] = f"/story-html/{urllib.parse.quote(s['id'])}?lang=en" if tp else ""
+    out["has_tenglish"] = bool(tp)
     out["language"] = detect_story_language(s)
     gpaths = list(s.get("gallery_paths") or [])
     gallery = []
@@ -214,8 +217,29 @@ def normalize_img_key(src, html_dir=""):
     return os.path.abspath(os.path.expanduser(s))
 
 
-def render_editable_html(story):
-    html_path = expand_path(story.get("html_path", ""))
+def tenglish_html_file(story):
+    """Absolute path of the story's Tenglish (English-script) HTML, or '' if none."""
+    tp = expand_path(story.get("tenglish_html_path", "") or "")
+    return tp if (tp and os.path.isfile(tp)) else ""
+
+
+def requested_html_lang(query):
+    qs = urllib.parse.parse_qs(query or "")
+    val = ((qs.get("lang") or qs.get("variant") or [""])[0] or "").strip().lower()
+    return "en" if val in ("en", "english", "tenglish") else "te"
+
+
+def editable_html_path(story, lang):
+    """HTML file that reader edits apply to: the Tenglish file when ?lang=en is active."""
+    if lang == "en":
+        tp = tenglish_html_file(story)
+        if tp:
+            return tp
+    return story.get("html_path") or ""
+
+
+def render_editable_html(story, html_path_override=None, lang="te"):
+    html_path = expand_path(html_path_override or story.get("html_path", ""))
     if not html_path or not os.path.isfile(html_path):
         return None
     html_dir = os.path.dirname(html_path)
@@ -244,6 +268,7 @@ def render_editable_html(story):
     rewritten = re.sub(r"<img\b[^>]*>", rewrite_img, raw, flags=re.I)
 
     sid_json = json.dumps(story["id"])
+    edit_qs_json = json.dumps("?lang=en" if lang == "en" else "")
     inject = f"""
 <style id="sg-inline-style">
 .sg-img-wrap {{ position: relative; display: block; width: fit-content; max-width: 100%; margin: 16px auto; }}
@@ -301,10 +326,18 @@ def render_editable_html(story):
   display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 5px;
   border: 1px solid rgba(255,255,255,0.35); font-size: 11px; font-weight: 500; opacity: 0.8;
 }}
+
+.sg-edit-mode .sg-img-del, .sg-edit-mode .sg-block-del, .sg-edit-mode .sg-sel-bar {{ display: none !important; opacity: 0 !important; }}
+.sg-edit-mode .sg-block-wrap.sg-del-hover {{ outline: none; }}
+.sg-edit-mode [data-sg-edit-block] {{ cursor: text; transition: background 0.12s ease, box-shadow 0.12s ease; border-radius: 4px; }}
+.sg-edit-mode [data-sg-edit-block]:hover {{ box-shadow: 0 0 0 1px rgba(0, 113, 227, 0.18); }}
+.sg-edit-mode [data-sg-edit-block]:focus {{ outline: none; background: rgba(0, 113, 227, 0.045); box-shadow: 0 0 0 2px rgba(0, 113, 227, 0.32); }}
+.sg-edit-mode [data-sg-edit-block]:empty::before {{ content: " "; }}
 </style>
 <script id="sg-inline-script">
 (function() {{
   const STORY_ID = {sid_json};
+  const SG_EDIT_QS = {edit_qs_json};
   function enhanceImages() {{
     document.querySelectorAll("img").forEach((img) => {{
       if (img.dataset.sgBound) return;
@@ -325,7 +358,7 @@ def render_editable_html(story):
         btn.disabled = true;
         btn.textContent = "Removing…";
         try {{
-          const res = await fetch("/api/stories/" + encodeURIComponent(STORY_ID) + "/html-images/remove", {{
+          const res = await fetch("/api/stories/" + encodeURIComponent(STORY_ID) + "/html-images/remove" + SG_EDIT_QS, {{
             method: "POST",
             headers: {{ "Content-Type": "application/json" }},
             body: JSON.stringify({{ path: sgPath }}),
@@ -372,7 +405,7 @@ def render_editable_html(story):
         const currentBlocks = Array.from(document.querySelectorAll(selector));
         const liveIdx = currentBlocks.indexOf(blk);
         try {{
-          const res = await fetch("/api/stories/" + encodeURIComponent(STORY_ID) + "/html-blocks/remove", {{
+          const res = await fetch("/api/stories/" + encodeURIComponent(STORY_ID) + "/html-blocks/remove" + SG_EDIT_QS, {{
             method: "POST",
             headers: {{ "Content-Type": "application/json" }},
             body: JSON.stringify({{ block_id: blk.id || "", block_index: liveIdx }}),
@@ -420,6 +453,7 @@ def render_editable_html(story):
 
     document.addEventListener("mouseup", (e) => {{
       if (e.target === bar || bar.contains(e.target)) return;
+      if (sgEditMode) {{ hideBar(); return; }}
       setTimeout(() => {{
         const sel = window.getSelection();
         const txt = sel ? sel.toString().trim() : "";
@@ -450,7 +484,7 @@ def render_editable_html(story):
       bar.textContent = "Removing…";
       bar.disabled = true;
       try {{
-        const res = await fetch("/api/stories/" + encodeURIComponent(STORY_ID) + "/html-text/remove", {{
+        const res = await fetch("/api/stories/" + encodeURIComponent(STORY_ID) + "/html-text/remove" + SG_EDIT_QS, {{
           method: "POST",
           headers: {{ "Content-Type": "application/json" }},
           body: JSON.stringify({{ text: toRemove }}),
@@ -506,6 +540,7 @@ def render_editable_html(story):
     }}
 
     function handleRemoveShortcut(e) {{
+      if (sgEditMode) return false;
       if (!e || (e.key !== "Backspace" && e.key !== "Delete")) return false;
       if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || e.isComposing) return false;
       if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return false;
@@ -526,6 +561,7 @@ def render_editable_html(story):
     // outside the reader iframe but text is still highlighted inside it.
     window.addEventListener("message", (e) => {{
       if (e.source !== window.parent || !e.data || e.data.type !== "sg-remove-selected-text") return;
+      if (sgEditMode) return;
       if (removing) return;
       const live = liveSelection();
       if (!live) return;
@@ -534,6 +570,135 @@ def render_editable_html(story):
       removeSavedSelection();
     }});
   }}
+
+  // ----- Inline Edit mode (toggled from the parent story toolbar) -----
+  let sgEditMode = false;
+  let sgEditOriginals = [];
+  let sgEditBaselines = [];
+  const SG_EDIT_TAGS = new Set(["p", "h1", "h2", "h3", "h4", "blockquote", "li"]);
+  const SG_EDIT_EXCLUDED = ["meta", "story-the-end", "the-end"];
+
+  function sgIsEditCandidate(el) {{
+    if (!el || el.nodeType !== 1) return false;
+    if (!SG_EDIT_TAGS.has((el.tagName || "").toLowerCase())) return false;
+    for (const c of SG_EDIT_EXCLUDED) if (el.classList.contains(c)) return false;
+    if (el.closest("figure, script, style, button, .sg-sel-bar")) return false;
+    return true;
+  }}
+  function sgHasCandidateDescendant(el) {{
+    for (const d of el.querySelectorAll("p, h1, h2, h3, h4, blockquote, li")) {{
+      if (sgIsEditCandidate(d)) return true;
+    }}
+    return false;
+  }}
+  function sgEditableBlocks() {{
+    return Array.from(document.body.querySelectorAll("p, h1, h2, h3, h4, blockquote, li"))
+      .filter((el) => sgIsEditCandidate(el) && !sgHasCandidateDescendant(el));
+  }}
+  function sgCleanBlockHtml(el) {{
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll(".sg-img-del, .sg-block-del, .sg-sel-bar, script#sg-inline-script, style#sg-inline-style").forEach((n) => n.remove());
+    clone.querySelectorAll(".sg-img-wrap").forEach((wrap) => {{
+      while (wrap.firstChild) wrap.parentNode.insertBefore(wrap.firstChild, wrap);
+      wrap.remove();
+    }});
+    [clone, ...clone.querySelectorAll("*")].forEach((n) => {{
+      Array.from(n.attributes).forEach((a) => {{
+        const name = a.name.toLowerCase();
+        if (name === "contenteditable" || name === "spellcheck" || name.startsWith("data-sg-")) n.removeAttribute(a.name);
+      }});
+      if (n.classList && n.classList.contains("sg-block-wrap")) {{
+        n.classList.remove("sg-block-wrap", "sg-del-hover");
+        if (!n.getAttribute("class")) n.removeAttribute("class");
+      }}
+    }});
+    return clone.innerHTML;
+  }}
+  function sgNotifyParent(msg) {{
+    try {{ if (window.parent && window.parent !== window) window.parent.postMessage(msg, "*"); }} catch (_) {{}}
+  }}
+  function sgEnableEditMode() {{
+    if (sgEditMode) return;
+    sgEditMode = true;
+    document.body.classList.add("sg-edit-mode");
+    sgEditOriginals = sgEditableBlocks();
+    sgEditBaselines = sgEditOriginals.map((el) => sgCleanBlockHtml(el));
+    sgEditOriginals.forEach((el) => {{
+      el.setAttribute("data-sg-edit-block", "1");
+      el.setAttribute("contenteditable", "true");
+      el.setAttribute("spellcheck", "true");
+    }});
+    const bar = document.querySelector(".sg-sel-bar");
+    if (bar) bar.style.display = "none";
+  }}
+  function sgDisableEditMode() {{
+    sgEditMode = false;
+    document.body.classList.remove("sg-edit-mode");
+    document.querySelectorAll("[contenteditable]").forEach((el) => {{
+      el.removeAttribute("contenteditable");
+      el.removeAttribute("spellcheck");
+    }});
+    document.querySelectorAll("[data-sg-edit-block]").forEach((el) => el.removeAttribute("data-sg-edit-block"));
+  }}
+  function sgCollectEdits() {{
+    const current = sgEditableBlocks();
+    const blocks = current.map((el) => {{
+      const idx = sgEditOriginals.indexOf(el);
+      const html = sgCleanBlockHtml(el);
+      if (idx < 0) return {{ index: null, tag: (el.tagName || "p").toLowerCase(), html: html }};
+      return {{ index: idx, tag: (el.tagName || "p").toLowerCase(), html: html, changed: html !== sgEditBaselines[idx] }};
+    }});
+    const dirty = blocks.some((b) => b.index === null || b.changed) || blocks.filter((b) => b.index !== null).length !== sgEditOriginals.length;
+    return {{ original_count: sgEditOriginals.length, blocks: blocks, dirty: dirty }};
+  }}
+  function sgIsSaveShortcut(e) {{
+    return (e.metaKey || e.ctrlKey) && !e.altKey && (e.key === "s" || e.key === "S");
+  }}
+  document.addEventListener("input", (e) => {{
+    if (!sgEditMode) return;
+    sgNotifyParent({{ type: "sg-edit-dirty", dirty: sgCollectEdits().dirty }});
+  }}, true);
+  document.addEventListener("paste", (e) => {{
+    if (!sgEditMode) return;
+    const t = e.target;
+    const host = t && t.nodeType === 1 ? t : (t && t.parentElement);
+    if (!host || !host.closest("[contenteditable='true']")) return;
+    e.preventDefault();
+    const text = ((e.clipboardData || window.clipboardData) || {{ getData: () => "" }}).getData("text/plain") || "";
+    // Insert as plain text; line breaks become <br> inside the same block.
+    const lines = text.split(String.fromCharCode(13)).join("").split(String.fromCharCode(10));
+    lines.forEach((line, i) => {{
+      if (i > 0) document.execCommand("insertLineBreak");
+      if (line) document.execCommand("insertText", false, line);
+    }});
+    sgNotifyParent({{ type: "sg-edit-dirty", dirty: sgCollectEdits().dirty }});
+  }}, true);
+  document.addEventListener("keydown", (e) => {{
+    if (!sgEditMode) return;
+    if (sgIsSaveShortcut(e)) {{
+      e.preventDefault();
+      e.stopPropagation();
+      sgNotifyParent({{ type: "sg-edit-save" }});
+    }} else if (e.key === "Escape") {{
+      e.preventDefault();
+      e.stopPropagation();
+      sgNotifyParent({{ type: "sg-edit-cancel" }});
+    }}
+  }}, true);
+  window.__sgInlineEdit = {{
+    enable: sgEnableEditMode,
+    disable: sgDisableEditMode,
+    collect: sgCollectEdits,
+    isOn: () => sgEditMode,
+  }};
+  window.addEventListener("message", (e) => {{
+    if (e.source !== window.parent || !e.data) return;
+    if (e.data.type === "sg-edit-mode") {{
+      if (e.data.enabled) sgEnableEditMode();
+      else sgDisableEditMode();
+    }}
+  }});
+
   function initAll() {{ enhanceImages(); enhanceBlocks(); initTextRemover(); }}
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initAll);
   else initAll();
@@ -3132,6 +3297,260 @@ def downloads_trash(paths, dry_run=False):
             "failed": failed, "trashed_paths": trashed_paths}
 
 
+
+# ---------------------------------------------------------------------------
+# Inline Edit mode: surgical block-level text edits saved back to the HTML file.
+# ---------------------------------------------------------------------------
+SG_EDIT_BLOCK_TAGS = {"p", "h1", "h2", "h3", "h4", "blockquote", "li"}
+SG_EDIT_EXCLUDED_CLASSES = {"meta", "story-the-end", "the-end"}
+SG_INLINE_ALLOWED_TAGS = {"b", "strong", "i", "em", "u", "br", "span", "a", "sub", "sup", "small", "mark", "s", "del", "ins"}
+SG_INLINE_DROP_WITH_CONTENT = {"script", "style", "iframe", "object", "embed", "noscript", "template", "svg", "button"}
+SG_INLINE_ALLOWED_ATTRS = {"class", "lang", "dir", "title"}
+
+
+def _sg_tag_end(raw, start):
+    """Offset just after the '>' that closes the tag starting at raw[start] (quote-aware)."""
+    i = start
+    quote = None
+    n = len(raw)
+    while i < n:
+        c = raw[i]
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c == ">":
+            return i + 1
+        i += 1
+    return n
+
+
+def _sg_is_edit_candidate(elem):
+    if elem.tag not in SG_EDIT_BLOCK_TAGS:
+        return False
+    if elem.classes & SG_EDIT_EXCLUDED_CLASSES:
+        return False
+    p = elem.parent
+    while p is not None:
+        if p.tag in ("figure", "script", "style", "button"):
+            return False
+        p = p.parent
+    return True
+
+
+def _sg_has_candidate_descendant(elem):
+    for ch in elem.children:
+        if _sg_is_edit_candidate(ch) or _sg_has_candidate_descendant(ch):
+            return True
+    return False
+
+
+def inline_edit_blocks(raw):
+    """Editable text blocks of a story HTML file, in document order.
+
+    A block is a p/h1-h4/blockquote/li (not .meta / .story-the-end, not inside a
+    <figure>) that contains no other editable block. The reader iframe uses the
+    same rule, so indexes line up between browser and disk.
+    Each item: {tag, start, inner_start, inner_end, end}.
+    """
+    root = _parse_story_tree(raw)
+    out = []
+
+    def walk(node):
+        for ch in node.children:
+            if _sg_is_edit_candidate(ch) and not _sg_has_candidate_descendant(ch):
+                inner_start = _sg_tag_end(raw, ch.start)
+                end = ch.end if ch.end > ch.start else len(raw)
+                close = raw.rfind("</", inner_start, end)
+                if close != -1 and re.match(r"</\s*" + re.escape(ch.tag) + r"\s*>", raw[close:end], re.I):
+                    inner_end = close
+                else:
+                    inner_end = end
+                if inner_end < inner_start:
+                    inner_end = inner_start
+                out.append({
+                    "tag": ch.tag,
+                    "start": ch.start,
+                    "inner_start": inner_start,
+                    "inner_end": inner_end,
+                    "end": end,
+                })
+                continue  # leaf block: nothing editable inside
+            walk(ch)
+
+    walk(root)
+    return out
+
+
+class _InlineSanitizer(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out = []
+        self.skip_depth = 0
+        self.open_tags = []
+
+    def _attrs(self, tag, attrs):
+        bits = []
+        for k, v in attrs:
+            k = (k or "").lower()
+            if v is None:
+                continue
+            if k in SG_INLINE_ALLOWED_ATTRS:
+                bits.append(f' {k}="{html_mod.escape(v, quote=True)}"')
+            elif k == "href" and tag == "a":
+                href = v.strip()
+                if re.match(r"^(javascript|data|vbscript):", href, re.I):
+                    continue
+                bits.append(f' href="{html_mod.escape(href, quote=True)}"')
+        return "".join(bits)
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if self.skip_depth:
+            if t in SG_INLINE_DROP_WITH_CONTENT:
+                self.skip_depth += 1
+            return
+        if t in SG_INLINE_DROP_WITH_CONTENT:
+            self.skip_depth = 1
+            return
+        if t == "br":
+            self.out.append("<br>")
+            return
+        if t in SG_INLINE_ALLOWED_TAGS:
+            self.out.append(f"<{t}{self._attrs(t, attrs)}>")
+            self.open_tags.append(t)
+        # Other tags (div, p, font, ...) are unwrapped: their text is kept.
+
+    def handle_startendtag(self, tag, attrs):
+        t = tag.lower()
+        if self.skip_depth:
+            return
+        if t == "br":
+            self.out.append("<br>")
+        elif t in SG_INLINE_ALLOWED_TAGS:
+            self.out.append(f"<{t}{self._attrs(t, attrs)}></{t}>")
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if self.skip_depth:
+            if t in SG_INLINE_DROP_WITH_CONTENT:
+                self.skip_depth -= 1
+            return
+        if t in SG_INLINE_ALLOWED_TAGS and t != "br" and t in self.open_tags:
+            # Close back to the matching open tag.
+            while self.open_tags:
+                top = self.open_tags.pop()
+                self.out.append(f"</{top}>")
+                if top == t:
+                    break
+
+    def handle_data(self, data):
+        if self.skip_depth or not data:
+            return
+        self.out.append(html_mod.escape(data, quote=False))
+
+    def result(self):
+        while self.open_tags:
+            self.out.append(f"</{self.open_tags.pop()}>")
+        return "".join(self.out)
+
+
+def sanitize_inline_html(fragment):
+    """Keep only safe inline formatting; strip scripts, reader attributes and block markup."""
+    frag = str(fragment or "")
+    # Reader-injected controls must never be saved.
+    frag = re.sub(r'<button\b[^>]*class="[^"]*sg-[^"]*"[^>]*>.*?</button>', "", frag, flags=re.I | re.S)
+    s = _InlineSanitizer()
+    try:
+        s.feed(frag)
+        s.close()
+    except Exception:
+        return html_mod.escape(re.sub(r"<[^>]*>", "", frag), quote=False)
+    return s.result()
+
+
+def apply_inline_edits_to_html_file(html_path, original_count, blocks):
+    """Apply block edits surgically. Returns (changed, error).
+
+    blocks: current editable blocks in document order, as
+      {"index": <original index>, "changed": bool, "html": inner}  for original blocks
+      {"index": None, "tag": "p", "html": inner}                    for newly split blocks
+    Original blocks missing from the list were deleted in the editor.
+    """
+    hp = expand_path(html_path or "")
+    if not hp or not os.path.isfile(hp):
+        return False, "No HTML file for this story"
+    raw = pathlib.Path(hp).read_text(encoding="utf-8", errors="ignore")
+    orig = inline_edit_blocks(raw)
+    try:
+        original_count = int(original_count)
+    except Exception:
+        return False, "Invalid edit payload"
+    if original_count != len(orig):
+        return False, "The story changed on disk since Edit mode started. Cancel and try again."
+    if not isinstance(blocks, list):
+        return False, "Invalid edit payload"
+
+    kept = {}
+    inserts_before = {}
+    seen = set()
+    last_idx = -1
+    anchor = 0
+    for item in blocks:
+        if not isinstance(item, dict):
+            return False, "Invalid edit payload"
+        idx = item.get("index", None)
+        if idx is None:
+            tag = str(item.get("tag") or "p").lower()
+            if tag not in SG_EDIT_BLOCK_TAGS:
+                tag = "p"
+            inserts_before.setdefault(anchor, []).append(
+                "<" + tag + ">" + sanitize_inline_html(item.get("html")) + "</" + tag + ">\n"
+            )
+            continue
+        try:
+            idx = int(idx)
+        except Exception:
+            return False, "Invalid edit payload"
+        if idx < 0 or idx >= len(orig) or idx in seen or idx <= last_idx:
+            return False, "Invalid edit payload"
+        seen.add(idx)
+        last_idx = idx
+        anchor = idx + 1
+        if item.get("changed"):
+            kept[idx] = sanitize_inline_html(item.get("html"))
+
+    deleted = [i for i in range(len(orig)) if i not in seen]
+    if not kept and not deleted and not inserts_before:
+        return False, None
+
+    rebuilt = []
+    src_cursor = 0
+    for i, b in enumerate(orig):
+        rebuilt.append(raw[src_cursor:b["start"]])
+        if i in inserts_before:
+            rebuilt.append("".join(inserts_before[i]))
+        if i in seen:
+            if i in kept and kept[i] != raw[b["inner_start"]:b["inner_end"]]:
+                rebuilt.append(raw[b["start"]:b["inner_start"]])
+                rebuilt.append(kept[i])
+                rebuilt.append(raw[b["inner_end"]:b["end"]])
+            else:
+                rebuilt.append(raw[b["start"]:b["end"]])
+        src_cursor = b["end"]
+        if i == len(orig) - 1 and len(orig) in inserts_before:
+            rebuilt.append("".join(inserts_before[len(orig)]))
+    if not orig and 0 in inserts_before:
+        rebuilt.append("".join(inserts_before[0]))
+    rebuilt.append(raw[src_cursor:])
+    new_raw = "".join(rebuilt)
+    if new_raw == raw:
+        return False, None
+    pathlib.Path(hp).write_text(new_raw, encoding="utf-8")
+    return True, None
+
+
 class GalleryHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -3219,7 +3638,11 @@ class GalleryHandler(BaseHTTPRequestHandler):
             db = load_db()
             for s in db.get("stories", []):
                 if s["id"] == sid:
-                    rendered = render_editable_html(s)
+                    lang = requested_html_lang(parsed.query)
+                    if lang == "en" and tenglish_html_file(s):
+                        rendered = render_editable_html(s, tenglish_html_file(s), lang="en")
+                    else:
+                        rendered = render_editable_html(s)
                     if rendered is not None:
                         rendered = inject_serif_reader_style(rendered)
                     if rendered is None:
@@ -3501,11 +3924,13 @@ class GalleryHandler(BaseHTTPRequestHandler):
         if m_img:
             sid, action = urllib.parse.unquote(m_img.group(1)), m_img.group(2)
             body = self.read_json_body()
+            edit_lang = requested_html_lang(parsed.query)
             db = load_db()
             for s in db.get("stories", []):
                 if s["id"] == sid:
+                    edit_hp = editable_html_path(s, edit_lang)
                     if action == "redistribute":
-                        hp_exp = expand_path(s.get("html_path") or "")
+                        hp_exp = expand_path(edit_hp or "")
                         if not hp_exp or not os.path.isfile(hp_exp):
                             return self.send_json({"error": "No HTML file for this story"}, status=400)
                         undo_id = uuid.uuid4().hex[:12]
@@ -3539,8 +3964,8 @@ class GalleryHandler(BaseHTTPRequestHandler):
                             save_db(db)
                             return self.send_json({"story": serialize_story(s), "restored": True})
                         if fallback_path:
-                            if s.get("html_path"):
-                                add_images_to_html_file(s["html_path"], [fallback_path])
+                            if edit_hp:
+                                add_images_to_html_file(edit_hp, [fallback_path])
                             g = list(s.get("gallery_paths") or [])
                             if fallback_path not in g:
                                 g.append(fallback_path)
@@ -3553,7 +3978,7 @@ class GalleryHandler(BaseHTTPRequestHandler):
                     if action == "remove":
                         target = (body.get("path") or "").strip()
                         undo_id = uuid.uuid4().hex[:12]
-                        hp_exp = expand_path(s.get("html_path") or "")
+                        hp_exp = expand_path(edit_hp or "")
                         prev_html = None
                         if hp_exp and os.path.isfile(hp_exp):
                             prev_html = pathlib.Path(hp_exp).read_text(encoding="utf-8", errors="ignore")
@@ -3570,8 +3995,8 @@ class GalleryHandler(BaseHTTPRequestHandler):
                             old_uid = PHOTO_UNDO_ORDER.pop(0)
                             PHOTO_UNDO_STACK.pop(old_uid, None)
                         removed_html = False
-                        if s.get("html_path"):
-                            removed_html = remove_image_from_html_file(s["html_path"], target)
+                        if edit_hp:
+                            removed_html = remove_image_from_html_file(edit_hp, target)
                         target_norm = normalize_img_key(target)
                         target_base = os.path.basename(target_norm) if target_norm and not target_norm.startswith(("http://", "https://")) else ""
                         new_gallery = []
@@ -3590,8 +4015,8 @@ class GalleryHandler(BaseHTTPRequestHandler):
                         raw_paths = body.get("paths") or []
                         saved_paths = [copy_photo_to_story_library(p, s) for p in raw_paths if p]
                         added_html = 0
-                        if s.get("html_path") and saved_paths:
-                            added_html = add_images_to_html_file(s["html_path"], saved_paths)
+                        if edit_hp and saved_paths:
+                            added_html = add_images_to_html_file(edit_hp, saved_paths)
                         existing = list(s.get("gallery_paths") or [])
                         for sp in saved_paths:
                             if sp not in existing:
@@ -3607,14 +4032,16 @@ class GalleryHandler(BaseHTTPRequestHandler):
         if m_blk:
             sid = urllib.parse.unquote(m_blk.group(1))
             body = self.read_json_body()
+            edit_lang = requested_html_lang(parsed.query)
             db = load_db()
             for s in db.get("stories", []):
                 if s["id"] == sid:
                     removed = False
-                    undo_id = push_text_undo(sid, s.get("html_path"), "section") if s.get("html_path") else ""
-                    if s.get("html_path"):
+                    edit_hp = editable_html_path(s, edit_lang)
+                    undo_id = push_text_undo(sid, edit_hp, "section") if edit_hp else ""
+                    if edit_hp:
                         removed = remove_block_from_html_file(
-                            s["html_path"],
+                            edit_hp,
                             block_id=str(body.get("block_id") or ""),
                             block_index=int(body.get("block_index", -1)),
                         )
@@ -3628,15 +4055,17 @@ class GalleryHandler(BaseHTTPRequestHandler):
         if m_txt:
             sid = urllib.parse.unquote(m_txt.group(1))
             body = self.read_json_body()
+            edit_lang = requested_html_lang(parsed.query)
             selected = str(body.get("text") or "")
             db = load_db()
             for s in db.get("stories", []):
                 if s["id"] == sid:
                     removed = False
                     undo_id = ""
-                    if s.get("html_path") and selected.strip():
-                        undo_id = push_text_undo(sid, s.get("html_path"), "text")
-                        removed = remove_text_from_html_file(s["html_path"], selected)
+                    edit_hp = editable_html_path(s, edit_lang)
+                    if edit_hp and selected.strip():
+                        undo_id = push_text_undo(sid, edit_hp, "text")
+                        removed = remove_text_from_html_file(edit_hp, selected)
                     if not removed:
                         drop_text_undo(undo_id)
                         undo_id = ""
@@ -3669,6 +4098,37 @@ class GalleryHandler(BaseHTTPRequestHandler):
                     save_db(db)
                     return self.send_json({"story": serialize_story(s), "restored": True, "kind": snap.get("kind", "text")})
             return self.send_json({"error": "Not found"}, status=404)
+            return self.send_json({"error": "Not found"}, status=404)
+
+        m_inline = re.match(r"^/api/(?:stories|story)/([^/]+)/inline-edit$", path)
+        if m_inline:
+            sid = urllib.parse.unquote(m_inline.group(1))
+            body = self.read_json_body()
+            edit_lang = requested_html_lang(parsed.query)
+            db = load_db()
+            for s in db.get("stories", []):
+                if s["id"] == sid:
+                    edit_hp = editable_html_path(s, edit_lang)
+                    if edit_lang == "en" and not tenglish_html_file(s):
+                        return self.send_json({"error": "This story has no English version"}, status=400)
+                    if not edit_hp:
+                        return self.send_json({"error": "No HTML file for this story"}, status=400)
+                    undo_id = push_text_undo(sid, edit_hp, "inline-edit")
+                    try:
+                        changed, err = apply_inline_edits_to_html_file(
+                            edit_hp, body.get("original_count"), body.get("blocks")
+                        )
+                    except Exception:
+                        changed, err = False, "Could not save edits"
+                    if err or not changed:
+                        drop_text_undo(undo_id)
+                        undo_id = ""
+                    if err:
+                        return self.send_json({"error": err, "changed": False}, status=409)
+                    if changed:
+                        s["updated_at"] = int(time.time())
+                        save_db(db)
+                    return self.send_json({"story": serialize_story(s), "changed": bool(changed), "undo_id": undo_id})
             return self.send_json({"error": "Not found"}, status=404)
 
         m = re.match(r"^/api/stories/([^/]+)/opened$", path)

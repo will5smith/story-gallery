@@ -8,7 +8,7 @@
   <link rel="icon" type="image/png" sizes="64x64" href="/static/favicon-64.png?v=5" />
   <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=5" />
   <link rel="manifest" href="/static/manifest.json" />
-  <link rel="stylesheet" href="/static/app.css?v=24" />
+  <link rel="stylesheet" href="/static/app.css?v=27" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -240,12 +240,15 @@
           <div class="reader-title" id="readerTitle"></div>
           <div class="reader-sub" id="readerSub"></div>
         </div>
+        <button type="button" class="story-id-pill reader-story-id hidden" id="readerStoryId" title="Click to copy story ID" aria-label="Copy story ID"></button>
       </div>
 
       <div class="reader-bar-center">
         <div class="segmented" id="formatSwitch">
           <button class="seg-btn" data-fmt="pdf" id="segPdf">PDF</button>
           <button class="seg-btn" data-fmt="html" id="segHtml">HTML</button>
+          <button class="seg-btn hidden" data-lang="en" id="segEnglish">English</button>
+          <button class="seg-btn hidden" data-lang="te" id="segTelugu">Telugu</button>
         </div>
         <select id="readerStatus" class="mac-select compact" title="Reading Status">
           <option value="unread">Unread</option>
@@ -255,6 +258,12 @@
       </div>
 
       <div class="reader-bar-right">
+          <button class="reader-btn hidden" id="readerInlineEditBtn" title="Edit the story text inline" aria-pressed="false">Edit</button>
+          <span class="inline-edit-controls hidden" id="inlineEditControls">
+            <button class="reader-btn inline-edit-save" id="inlineEditSaveBtn" title="Save edits (⌘S)">Save</button>
+            <button class="reader-btn" id="inlineEditCancelBtn" title="Discard unsaved edits (Esc)">Cancel</button>
+            <span class="inline-edit-status" id="inlineEditStatus" aria-live="polite"></span>
+          </span>
           <button class="reader-btn hidden" id="readerTextUndoBtn" title="Restore the last removed text">↩ Undo Text</button>
           <button class="reader-btn" id="readerRedistributeBtn" title="Evenly redistribute all photos across the story">⇄ Redistribute</button>
           <button class="reader-btn" id="readerPhotosPanelBtn" title="Toggle Photos Panel (Story Photos &amp; Apple Photos)" aria-pressed="false">🖼 Photos Panel</button>
@@ -263,7 +272,7 @@
         <button class="reader-btn" id="readerNext" title="Next Story (→)">→</button>
         <button class="reader-btn" id="readerNewTab" title="Open in Browser Tab">↗ Tab</button>
         <button class="reader-btn" id="readerReveal" title="Reveal File in Finder">Finder</button>
-        <button class="reader-btn" id="readerEdit" title="Edit Story">Edit</button>
+        <button class="reader-btn" id="readerEdit" title="Edit story details">Details</button>
         <button class="reader-btn" id="readerLockBtn" title="Quick Privacy Lock (L)">🔒</button>
       </div>
     </div>
@@ -376,6 +385,10 @@
     <div class="modal-card">
       <div class="modal-header">
         <h2 id="editorHeading">Add Story</h2>
+        <div class="editor-story-id hidden" id="editorStoryIdWrap" title="Read-only story ID">
+          <span class="editor-story-id-label">Story ID</span>
+          <button type="button" class="story-id-pill" id="editorStoryId" title="Click to copy story ID" aria-label="Copy story ID"></button>
+        </div>
         <button class="icon-btn" id="editorClose">✕</button>
       </div>
 
@@ -503,6 +516,6 @@
   <div class="toast hidden" id="toast"></div>
 
   <input type="file" id="readerAddPhotosInput" accept="image/*" multiple hidden />
-  <script src="/static/app.js?v=28"></script>
+  <script src="/static/app.js?v=31"></script>
 </body>
 </html>
