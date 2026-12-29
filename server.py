@@ -3915,6 +3915,13 @@ class GalleryHandler(BaseHTTPRequestHandler):
                 "last_opened": 0,
                 "open_count": 0,
             }
+            if "actresses" in body and body["actresses"] is not None:
+                values = body["actresses"]
+                if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
+                    return self.send_json({"error": "Actresses must be a list of names"}, status=400)
+                item["actresses"] = list(dict.fromkeys(v.strip() for v in values if v.strip()))
+            else:
+                item["actresses"] = [item["actress"]] if item["actress"] else []
             db = load_db()
             db["stories"].insert(0, item)
             save_db(db)
@@ -4154,12 +4161,24 @@ class GalleryHandler(BaseHTTPRequestHandler):
             return self.send_error(HTTPStatus.NOT_FOUND)
         sid = m.group(1)
         body = self.read_json_body()
+        if body.get("actresses") is not None:
+            values = body["actresses"]
+            if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
+                return self.send_json({"error": "Actresses must be a list of names"}, status=400)
         db = load_db()
         for s in db["stories"]:
             if s["id"] == sid:
+                previous_actress = str(s.get("actress") or "").strip()
                 for k in ("title", "actress", "album", "notes", "status"):
                     if k in body and body[k] is not None:
                         s[k] = str(body[k]).strip()
+                current_actress = str(s.get("actress") or "").strip()
+                if body.get("actresses") is not None:
+                    s["actresses"] = list(dict.fromkeys(v.strip() for v in body["actresses"] if v.strip()))
+                elif previous_actress != current_actress:
+                    current_list = s.get("actresses") or []
+                    if len(current_list) <= 1:
+                        s["actresses"] = [current_actress] if current_actress else []
                 if "backlog" in body:
                     s["backlog"] = bool(body["backlog"])
                 if "favorite" in body:

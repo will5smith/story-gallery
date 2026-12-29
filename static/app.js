@@ -3,6 +3,7 @@
   let filter = { type: "library", value: "all" };
   let searchQuery = "";
   let sortBy = "actress-asc";
+  let newlyAddedSortOverride = false;
   let randomOrderMap = new Map();
   let activeReaderId = null;
   let activeFormat = "pdf";
@@ -465,6 +466,7 @@
       return;
     }
     sortBy = e.target.value;
+    if (filter.type === "library" && filter.value === "newly") newlyAddedSortOverride = true;
     if (sortBy === "random") reshuffleStories();
     renderHome();
   });
@@ -479,6 +481,7 @@
         return;
       }
       sortBy = "random";
+      if (filter.type === "library" && filter.value === "newly") newlyAddedSortOverride = true;
       $("sortSelect").value = "random";
       reshuffleStories();
       renderHome();
@@ -667,9 +670,25 @@
   window.addEventListener("hashchange", () => { syncReaderFromUrl(); });
 
 
+  function storyActresses(s) {
+    const list = Array.isArray(s.actresses)
+      ? s.actresses.filter((a) => typeof a === "string" && a.trim()).map((a) => a.trim())
+      : [];
+    if (list.length) return [...new Set(list)];
+    return s.actress ? [s.actress] : [];
+  }
+
+  function editedStoryActresses(existing, actress) {
+    if (!existing) return actress ? [actress] : [];
+    const current = storyActresses(existing);
+    const previous = (existing.actress || "").trim();
+    if (previous !== actress && current.length <= 1) return actress ? [actress] : [];
+    return current;
+  }
+
   function populateDatalists() {
     const albums = [...new Set(stories.map((s) => s.album).filter(Boolean))].sort();
-    const actresses = [...new Set(stories.map((s) => s.actress).filter(Boolean))].sort();
+    const actresses = [...new Set(stories.reduce((all, s) => all.concat(storyActresses(s)), []))].sort();
     $("albumDatalist").innerHTML = albums.map((a) => `<option value="${esc(a)}"></option>`).join("");
     $("actressDatalist").innerHTML = actresses.map((a) => `<option value="${esc(a)}"></option>`).join("");
   }
@@ -684,6 +703,7 @@
     $("count-all").textContent = activeStories.length;
     $("count-fav").textContent = activeStories.filter((s) => s.favorite).length;
     $("count-recent").textContent = activeStories.filter((s) => s.last_opened > 0).length;
+    if ($("count-newly")) $("count-newly").textContent = activeStories.length;
     $("count-unread").textContent = activeStories.filter((s) => s.status === "unread").length;
     $("count-reading").textContent = activeStories.filter((s) => s.status === "reading").length;
     $("count-finished").textContent = activeStories.filter((s) => s.status === "finished").length;
@@ -693,7 +713,9 @@
     const actressCounts = {};
     activeStories.forEach((s) => {
       if (s.album) albumCounts[s.album] = (albumCounts[s.album] || 0) + 1;
-      if (s.actress) actressCounts[s.actress] = (actressCounts[s.actress] || 0) + 1;
+      storyActresses(s).forEach((name) => {
+        actressCounts[name] = (actressCounts[name] || 0) + 1;
+      });
     });
 
     $("albumNav").innerHTML = Object.entries(albumCounts)
@@ -711,6 +733,7 @@
       btn.classList.toggle("active", isAct);
       btn.onclick = () => {
         filter = { type: btn.dataset.filterType, value: btn.dataset.filterValue };
+        if (filter.type === "library" && filter.value === "newly") newlyAddedSortOverride = false;
         $("sidebar").classList.remove("open");
         renderSidebar();
         if (homeSection !== "stories") setHomeSection("stories", { history: "push" });
@@ -728,6 +751,11 @@
     randomOrderMap = new Map(ids.map((id, idx) => [id, idx]));
   }
 
+  function storyCreatedAt(s) {
+    const n = Number(s && s.created_at);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
   function getFilteredStories() {
     let list = stories.filter((s) => {
       if (filter.type === "backlog") {
@@ -740,10 +768,10 @@
         if (filter.value === "recent" && !s.last_opened) return false;
       } else if (filter.type === "status" && s.status !== filter.value) return false;
       else if (filter.type === "album" && s.album !== filter.value) return false;
-      else if (filter.type === "actress" && s.actress !== filter.value) return false;
+      else if (filter.type === "actress" && !storyActresses(s).includes(filter.value)) return false;
 
       if (searchQuery) {
-        const hay = `${s.title} ${s.actress} ${s.album} ${(s.tags || []).join(" ")} ${s.notes}`.toLowerCase();
+        const hay = `${s.title} ${s.actress} ${storyActresses(s).join(" ")} ${s.album} ${(s.tags || []).join(" ")} ${s.notes}`.toLowerCase();
         if (!hay.includes(searchQuery) && !storyIdMatchesSearch(s)) return false;
       }
       return true;
@@ -752,26 +780,27 @@
     if (sortBy === "random" && randomOrderMap.size === 0 && stories.length) {
       reshuffleStories();
     }
+    const orderBy = (filter.type === "library" && filter.value === "newly" && !newlyAddedSortOverride) ? "newest" : sortBy;
     list.sort((a, b) => {
-      if (sortBy === "random") {
+      if (orderBy === "random") {
         const ra = randomOrderMap.has(a.id) ? randomOrderMap.get(a.id) : 999999;
         const rb = randomOrderMap.has(b.id) ? randomOrderMap.get(b.id) : 999999;
         return ra - rb;
       }
-      if (sortBy === "recent") return (b.last_opened || 0) - (a.last_opened || 0) || b.created_at - a.created_at;
-      if (sortBy === "title") return a.title.localeCompare(b.title);
-      if (sortBy === "actress-asc" || sortBy === "actress") return (displayCardActress(a) || "zzz").localeCompare(displayCardActress(b) || "zzz") || a.title.localeCompare(b.title);
-      if (sortBy === "actress-desc") return (displayCardActress(b) || "").localeCompare(displayCardActress(a) || "") || a.title.localeCompare(b.title);
-      if (sortBy === "photos-desc") return (b.gallery?.length || 0) - (a.gallery?.length || 0) || a.title.localeCompare(b.title);
-      if (sortBy === "photos-asc") return (a.gallery?.length || 0) - (b.gallery?.length || 0) || a.title.localeCompare(b.title);
-      return (b.created_at || 0) - (a.created_at || 0);
+      if (orderBy === "recent") return (b.last_opened || 0) - (a.last_opened || 0) || storyCreatedAt(b) - storyCreatedAt(a);
+      if (orderBy === "title") return a.title.localeCompare(b.title);
+      if (orderBy === "actress-asc" || orderBy === "actress") return (displayCardActress(a) || "zzz").localeCompare(displayCardActress(b) || "zzz") || a.title.localeCompare(b.title);
+      if (orderBy === "actress-desc") return (displayCardActress(b) || "").localeCompare(displayCardActress(a) || "") || a.title.localeCompare(b.title);
+      if (orderBy === "photos-desc") return (b.gallery?.length || 0) - (a.gallery?.length || 0) || a.title.localeCompare(b.title);
+      if (orderBy === "photos-asc") return (a.gallery?.length || 0) - (b.gallery?.length || 0) || a.title.localeCompare(b.title);
+      return storyCreatedAt(b) - storyCreatedAt(a);
     });
     return list;
   }
 
   function viewHeading() {
     if (filter.type === "backlog") return "To Build Later";
-    if (filter.type === "library") return { all: "All Stories", favorites: "Favorites", recent: "Recently Read" }[filter.value] || "All Stories";
+    if (filter.type === "library") return { all: "All Stories", favorites: "Favorites", recent: "Recently Read", newly: "Newly added" }[filter.value] || "All Stories";
     if (filter.type === "status") return filter.value.charAt(0).toUpperCase() + filter.value.slice(1);
     return filter.value;
   }
@@ -817,7 +846,15 @@
     return raw;
   }
 
+  function syncStorySortSelect() {
+    if (homeSection !== "stories") return;
+    if ($("sortSelect").dataset.mode === "actresses") return;
+    const shown = (filter.type === "library" && filter.value === "newly" && !newlyAddedSortOverride) ? "newest" : sortBy;
+    if ([...$("sortSelect").options].some((o) => o.value === shown)) $("sortSelect").value = shown;
+  }
+
   function renderGrid() {
+    syncStorySortSelect();
     const list = getFilteredStories();
     $("viewTitle").textContent = viewHeading();
     $("viewCount").textContent = `${list.length} ${list.length === 1 ? "story" : "stories"}`;
@@ -2071,6 +2108,8 @@
       favorite: $("favInput").checked,
     };
 
+    payload.actresses = editedStoryActresses(id ? stories.find((s) => s.id === id) : null, payload.actress);
+
     try {
       const res = await api(id ? `/api/stories/${id}` : "/api/stories", {
         method: id ? "PUT" : "POST",
@@ -2528,16 +2567,32 @@
     return a || "Unknown";
   }
 
+  function actressGroupNames(s) {
+    const individual = storyActresses(s);
+    const previous = actressGroupName(s);
+    if (!individual.length) return [previous];
+    // Retain the existing aggregate group for multi-actress stories.
+    const names = previous === "Multiple" ? individual.concat(["Multiple"]) : individual.slice();
+    const seen = new Set();
+    return names.filter((name) => {
+      const key = name.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+
   function buildActressGroups() {
     const groups = new Map();
     activeLibraryStories().forEach((s) => {
-      const name = actressGroupName(s);
-      const key = name.toLowerCase();
-      if (!groups.has(key)) groups.set(key, { name, stories: [], photos: 0, cover: "" });
-      const g = groups.get(key);
-      g.stories.push(s);
-      g.photos += (s.gallery || []).length;
-      if (!g.cover && s.cover_url) g.cover = s.cover_url;
+      actressGroupNames(s).forEach((name) => {
+        const key = name.toLowerCase();
+        if (!groups.has(key)) groups.set(key, { name, stories: [], photos: 0, cover: "" });
+        const g = groups.get(key);
+        g.stories.push(s);
+        g.photos += (s.gallery || []).length;
+        if (!g.cover && s.cover_url) g.cover = s.cover_url;
+      });
     });
     return [...groups.values()];
   }
@@ -2583,9 +2638,9 @@
     const bar = $("actressDetailBar");
     if (actressDetail) {
       const key = actressDetail.toLowerCase();
-      let list = activeLibraryStories().filter((s) => actressGroupName(s).toLowerCase() === key);
+      let list = activeLibraryStories().filter((s) => actressGroupNames(s).some((name) => name.toLowerCase() === key));
       if (searchQuery) {
-        list = list.filter((s) => (s.title + " " + s.actress + " " + (s.tags || []).join(" ")).toLowerCase().includes(searchQuery) || storyIdMatchesSearch(s));
+        list = list.filter((s) => (s.title + " " + storyActresses(s).join(" ") + " " + (s.tags || []).join(" ")).toLowerCase().includes(searchQuery) || storyIdMatchesSearch(s));
       }
       list.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
       bar.classList.remove("hidden");
